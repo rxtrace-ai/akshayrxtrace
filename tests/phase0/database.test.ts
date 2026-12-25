@@ -75,8 +75,25 @@ beforeAll(async () => {
     INSERT INTO boxes(id,company_id,sscc) VALUES ('${owner}','${owner}','BA'),('${other}','${other}','BB');
   `);
   await db.exec(migration('20261225020000_phase0_serial_and_packaging_integrity.sql'));
+  await db.exec(migration('20261225030000_phase0_generation_operations.sql'));
 }, 30000);
 afterAll(async () => { await db?.close(); });
+
+describe('generation operation SQL contract', () => {
+  it('denies clients and enforces one company request claim across endpoints', async () => {
+    for (const role of ['anon','authenticated']) await asRole(role, async () => {
+      await expect(db.query('SELECT * FROM generation_operations')).rejects.toThrow(/permission denied/);
+      await expect(db.query(`INSERT INTO generation_operations(company_id,actor_id,endpoint,request_id,request_hash) VALUES ($1,$1,'unit_create','r','hash')`, [owner])).rejects.toThrow(/permission denied/);
+    });
+    await asRole('service_role', async () => {
+      const insert = `INSERT INTO generation_operations(company_id,actor_id,endpoint,request_id,request_hash) VALUES ($1,$1,'unit_create','r','hash')`;
+      await db.query(insert, [owner]);
+      await expect(db.query(insert, [owner])).rejects.toThrow(/unique constraint/);
+      await db.query(insert, [other]);
+      await expect(db.query(`UPDATE generation_operations SET state='completed' WHERE company_id=$1`, [owner])).rejects.toThrow(/check constraint/);
+    });
+  });
+});
 
 describe('Phase 0 SQL permissions', () => {
   it('denies private tables to anonymous and authenticated roles', async () => {

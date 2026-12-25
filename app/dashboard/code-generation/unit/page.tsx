@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -77,6 +78,7 @@ function formatDate(value: string | null | undefined) {
 }
 
 export default function UnitCodeGenerationPage() {
+  const pendingRequest = useRef<{ body: string; key: string } | null>(null);
   const { data: entitlementSummary } = useSubscriptionSummary();
   const generationDecision = entitlementSummary?.decisions?.generation;
   const subscriptionActive = entitlementSummary?.subscriptionStatus?.status === 'active';
@@ -165,26 +167,28 @@ export default function UnitCodeGenerationPage() {
 
     try {
       setGenerating(true);
-      const idempotencyKey =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `${Date.now()}-${selected.id}-${quantity}`;
+      const requestBody = JSON.stringify({
+        unit_sku_master_id: selected.id,
+        quantity,
+        code_type: codeType,
+        compliance_ack: true,
+      });
+      if (pendingRequest.current?.body !== requestBody) {
+        pendingRequest.current = { body: requestBody, key: createIdempotencyKey() };
+      }
+      const idempotencyKey = pendingRequest.current.key;
       const res = await fetch('/api/unit/create', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Idempotency-Key': idempotencyKey,
         },
-        body: JSON.stringify({
-          unit_sku_master_id: selected.id,
-          quantity,
-          code_type: codeType,
-          compliance_ack: true,
-        }),
+        body: requestBody,
       });
 
       const out = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 400 || res.status === 401) pendingRequest.current = null;
         throw new Error(getApiErrorMessage(out, 'Unable to generate unit codes right now. Please retry.'));
       }
 
@@ -213,6 +217,7 @@ export default function UnitCodeGenerationPage() {
         };
       });
 
+      pendingRequest.current = null;
       setGenerated((prev) => [...prev, ...nextItems]);
       setSuccess(
         `Generated ${nextItems.length} unit code(s) successfully${out?.data?.batch_no ? ` in batch ${out.data.batch_no}` : ''} using ${selected.gtin ? 'GS1' : 'PIC'} mode from SKU Master.`

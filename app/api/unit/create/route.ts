@@ -1,3 +1,4 @@
+import { generationOperation } from '@/lib/codeGeneration/operation';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { supabaseServer } from '@/lib/supabase/server';
@@ -100,7 +101,7 @@ async function maybeStoreSuccessfulReplay(params: {
   });
 }
 
-export async function POST(req: Request) {
+async function generate(req: Request) {
   let batchLog: { id: string; batchNo: string } | null = null;
   try {
     const supabase = getSupabaseAdmin();
@@ -541,3 +542,5 @@ export async function POST(req: Request) {
     return NextResponse.json(response.payload, { status: response.status });
   }
 }
+
+export const POST = generationOperation('unit_create', generate);

@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
 import { saveAs } from 'file-saver';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -145,6 +146,7 @@ function exportGeneratedSsccCsv(labels: SSCCLabel[]) {
 }
 
 export default function SSCCCodeGenerationPage() {
+  const pendingRequest = useRef<{ body: string; key: string } | null>(null);
   const { data: entitlementSummary, loading: subscriptionLoading } = useSubscriptionSummary();
   const generationDecision = entitlementSummary?.decisions?.generation;
   const subscriptionActive = entitlementSummary?.subscriptionStatus?.status === 'active';
@@ -296,32 +298,34 @@ export default function SSCCCodeGenerationPage() {
 
     try {
       setLoading(true);
-      const idempotencyKey =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `${Date.now()}-${selectedSkuMaster.id}-${singleRequestedCodes}`;
+      const requestBody = JSON.stringify({
+        unit_sku_master_id: selectedSkuMaster.id,
+        units_per_box: form.unitsPerBox,
+        boxes_per_carton: form.boxesPerCarton,
+        cartons_per_pallet: form.cartonsPerPallet,
+        number_of_pallets: form.numberOfPallets,
+        generate_box: form.generateBox,
+        generate_carton: form.generateCarton,
+        generate_pallet: form.generatePallet,
+        code_type: form.codeType,
+        compliance_ack: true,
+      });
+      if (pendingRequest.current?.body !== requestBody) {
+        pendingRequest.current = { body: requestBody, key: createIdempotencyKey() };
+      }
+      const idempotencyKey = pendingRequest.current.key;
       const res = await fetch('/api/sscc/generate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Idempotency-Key': idempotencyKey,
         },
-        body: JSON.stringify({
-          unit_sku_master_id: selectedSkuMaster.id,
-          units_per_box: form.unitsPerBox,
-          boxes_per_carton: form.boxesPerCarton,
-          cartons_per_pallet: form.cartonsPerPallet,
-          number_of_pallets: form.numberOfPallets,
-          generate_box: form.generateBox,
-          generate_carton: form.generateCarton,
-          generate_pallet: form.generatePallet,
-          code_type: form.codeType,
-          compliance_ack: true,
-        }),
+        body: requestBody,
       });
 
       const out = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 400 || res.status === 401) pendingRequest.current = null;
         throw new Error(getApiErrorMessage(out, 'Unable to generate SSCC codes right now. Please retry.'));
       }
 
@@ -341,6 +345,7 @@ export default function SSCCCodeGenerationPage() {
         codeType: normalizeLabelCodeType(form.codeType),
       }));
 
+      pendingRequest.current = null;
       setLabels((prev) => [...prev, ...nextLabels]);
       const levelBreakdown = [
         form.generateBox ? `${Array.isArray(data?.boxes) ? data.boxes.length : 0} Box` : null,
