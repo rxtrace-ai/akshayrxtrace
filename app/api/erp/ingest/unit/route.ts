@@ -1,3 +1,4 @@
+import { insertUnitBatchWithFallback } from '@/lib/erp/unitInsert';
 import { apiJson } from '@/lib/api/response';
 import { supabaseServer } from '@/lib/supabase/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
@@ -67,48 +68,6 @@ async function resolveAuthCompany() {
 
 function isUniqueViolation(error: any) {
   return error?.code === '23505' || String(error?.message || '').toLowerCase().includes('unique');
-}
-
-async function insertUnitBatchWithFallback(params: {
-  admin: ReturnType<typeof getSupabaseAdmin>;
-  batch: UnitInsertRow[];
-  results: ImportResults;
-}) {
-  const { admin, batch, results } = params;
-  let inserted = 0;
-
-  const { error: batchError } = await admin.from('labels_units').insert(batch);
-  if (!batchError) {
-    return { inserted, fatalError: null as string | null, duplicates: 0 };
-  }
-
-  if (!isUniqueViolation(batchError)) {
-    return { inserted, fatalError: batchError.message || 'Failed to import units', duplicates: 0 };
-  }
-
-  let duplicates = 0;
-  for (const row of batch) {
-    const { error: rowError } = await admin.from('labels_units').insert(row);
-    if (!rowError) {
-      inserted += 1;
-      continue;
-    }
-
-    if (isUniqueViolation(rowError)) {
-      duplicates += 1;
-      results.duplicates += 1;
-      results.skipped += 1;
-      continue;
-    }
-
-    return {
-      inserted,
-      fatalError: rowError.message || 'Failed to import unit row',
-      duplicates,
-    };
-  }
-
-  return { inserted, fatalError: null as string | null, duplicates };
 }
 
 export async function POST(req: Request) {
@@ -437,19 +396,22 @@ export async function POST(req: Request) {
           return apiJson(payload, { status: 403 });
         }
 
-        const { inserted, fatalError } = await insertUnitBatchWithFallback({
+        const insertion = await insertUnitBatchWithFallback({
           admin,
           batch,
           results,
         });
 
-        const refundQty = batch.length - inserted;
+        const { inserted, canRefund } = insertion;
+        let fatalError = insertion.fatalError;
+        const refundQty = canRefund ? batch.length - inserted : 0;
         if (refundQty > 0) {
-          await refundEntitlement({
+          const refund = await refundEntitlement({
             companyId,
             usageType: UsageType.UNIT_LABEL,
             quantity: refundQty,
           });
+          if (!refund.ok) fatalError = 'QUOTA_RECONCILIATION_REQUIRED';
         }
 
         results.imported += inserted;

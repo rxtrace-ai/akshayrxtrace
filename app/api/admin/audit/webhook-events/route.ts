@@ -4,7 +4,7 @@ import { requireAdminRole } from "@/lib/auth/admin";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { errorResponse, successResponse } from "@/lib/admin/responses";
 import { getOrGenerateCorrelationId } from "@/lib/observability";
-import { buildSafeIlikePattern } from "@/lib/api/filter";
+import { readWebhookEvents } from "@/lib/admin/webhookEvents";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,24 +29,10 @@ export async function GET(req: NextRequest) {
   const q = String(url.searchParams.get("q") || "").trim();
 
   const supabase = getSupabaseAdmin();
-  let query = supabase
-    .from("webhook_events")
-    .select(
-      "id, event_id, event_type, processing_status, retry_count, received_at, processed_at, error_message, correlation_id",
-      { count: "exact" }
-    )
-    .order("received_at", { ascending: false });
-
-  if (status) query = query.eq("processing_status", status);
-  if (type) query = query.ilike("event_type", `%${type}%`);
-  if (q) {
-    const pattern = buildSafeIlikePattern(q, 80);
-    if (pattern) {
-      query = query.or(`event_id.ilike.${pattern},correlation_id.ilike.${pattern}`);
-    }
-  }
-
-  const { data, error, count } = await query.range(from, to);
+  const { data, error, count, legacy, unsupportedFilter } = await readWebhookEvents(supabase, {
+    from, to, status, type, search: q,
+  });
+  if (unsupportedFilter) return errorResponse(422, "UNSUPPORTED_FILTER", "This webhook ledger does not record the requested processing status", correlationId);
   if (error) {
     return errorResponse(500, "INTERNAL_ERROR", error.message, correlationId);
   }
@@ -59,6 +45,7 @@ export async function GET(req: NextRequest) {
       page_size: pageSize,
       total: count || 0,
       rows: data || [],
+      schema_mode: legacy ? "legacy" : "processing",
     },
     correlationId
   );
