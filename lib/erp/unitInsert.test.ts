@@ -29,4 +29,8 @@ describe('ERP insertion accounting', () => {
     const f=fixture([{data:null,error:null}]);
     expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({canRefund:false,fatalError:'INSERT_OUTCOME_UNKNOWN'});
   });
+  it('does not refund when the returned representation may have been truncated', async () => {
+    const f=fixture([{data:[{id:1}],error:null}]);
+    expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:1,canRefund:false,fatalError:'INSERT_OUTCOME_UNKNOWN'});
+  });
 });

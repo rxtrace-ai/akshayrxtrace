@@ -14,6 +14,7 @@ export async function insertUnitBatchWithFallback<T extends object>(params: {
   const bulk = await admin.from('labels_units').insert(batch).select('id');
   if (!bulk.error) {
     if (!Array.isArray(bulk.data)) return { inserted, duplicates: 0, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
+    if (bulk.data.length !== batch.length) return { inserted: bulk.data.length, duplicates: 0, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
     return { inserted: bulk.data.length, duplicates: 0, canRefund: true, fatalError: null as string | null };
   }
   if (bulk.error.code !== '23505') {
@@ -24,6 +25,7 @@ export async function insertUnitBatchWithFallback<T extends object>(params: {
     const result = await admin.from('labels_units').insert(row).select('id');
     if (!result.error) {
       if (!Array.isArray(result.data)) return { inserted, duplicates, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
+      if (result.data.length !== 1) return { inserted, duplicates, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
       inserted += result.data.length;
     } else if (result.error.code === '23505') {
       duplicates++; results.duplicates++; results.skipped++;
