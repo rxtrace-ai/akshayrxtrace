@@ -200,7 +200,10 @@ function LoginContent() {
         return;
       }
 
-      if (data.user.user_metadata?.is_admin === true) {
+      const adminAccess = await fetch('/api/auth/admin-access', { cache: 'no-store' })
+        .then((response) => response.ok ? response.json() : null)
+        .catch(() => null);
+      if (adminAccess?.isAdmin === true) {
         router.push("/admin");
         return;
       }

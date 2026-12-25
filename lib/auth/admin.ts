@@ -56,30 +56,9 @@ async function resolveAuthenticatedUser(): Promise<{
   }
 }
 
-/**
- * PHASE-1: Check if a user is an admin
- * Admin status is stored in auth.users.user_metadata.is_admin or a separate admin_users table
- */
+/** Administrator access comes only from protected role membership. */
 export async function isAdmin(userId: string): Promise<boolean> {
-  try {
-    const role = await getAdminRole(userId);
-    if (role) return true;
-
-    const admin = getSupabaseAdmin();
-    const { data, error } = await admin.auth.admin.getUserById(userId);
-    if (error) {
-      if (error.code !== 'user_not_found') {
-        console.warn('PHASE-1: Could not fetch user metadata for admin check:', error.message);
-      }
-      return false;
-    }
-    const user = (data as any)?.user;
-    const meta = user?.user_metadata ?? user?.raw_user_meta_data;
-    return meta?.is_admin === true;
-  } catch (error) {
-    console.error('PHASE-1: Error in isAdmin check:', error);
-    return false;
-  }
+  return (await getAdminRole(userId)) !== null;
 }
 
 /**
@@ -139,111 +118,26 @@ export async function requireAdmin(): Promise<{ userId: string; error?: NextResp
   return { userId: userId! };
 }
 
-/**
- * PHASE-1: Set admin status for a user
- * This should only be called by super admins or during initial setup
- */
-export async function setAdminStatus(userId: string, isAdmin: boolean): Promise<{ success: boolean; error?: string }> {
-  try {
-    const admin = getSupabaseAdmin();
-    
-    // PHASE-1: Update user metadata
-    const { error: updateError } = await admin.auth.admin.updateUserById(userId, {
-      user_metadata: { is_admin: isAdmin },
-    });
-    
-    if (updateError) {
-      return { success: false, error: updateError.message };
-    }
-    
-    // PHASE-1: Also update admin_users table if it exists
-    try {
-      const { error: tableError } = await admin
-        .from('admin_users')
-        .upsert({
-          user_id: userId,
-          is_active: isAdmin,
-          updated_at: new Date().toISOString(),
-        }, {
-          onConflict: 'user_id',
-        });
-      
-      if (tableError && tableError.code !== '42P01') { // Ignore if table doesn't exist
-        console.warn('PHASE-1: Could not update admin_users table:', tableError);
-      }
-    } catch (tableErr) {
-      // PHASE-1: Table might not exist, that's okay
-      console.warn('PHASE-1: admin_users table might not exist:', tableErr);
-    }
-    
-    return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message || String(error) };
-  }
-}
-
-/**
- * PHASE-1: Get all admin users
- */
-export async function getAllAdmins(): Promise<Array<{ userId: string; email?: string }>> {
-  try {
-    const admin = getSupabaseAdmin();
-    
-    // PHASE-1: Get users with is_admin in metadata
-    const { data: { users }, error: listError } = await admin.auth.admin.listUsers();
-    
-    if (listError) {
-      console.error('PHASE-1: Error listing users:', listError);
-      return [];
-    }
-    
-    const admins = users
-      .filter(user => user.user_metadata?.is_admin === true)
-      .map(user => ({
-        userId: user.id,
-        email: user.email,
-      }));
-    
-    return admins;
-  } catch (error) {
-    console.error('PHASE-1: Error in getAllAdmins:', error);
-    return [];
-  }
-}
-
 export async function getAdminRole(userId: string): Promise<string | null> {
+  if (!userId) return null;
   try {
     const admin = getSupabaseAdmin();
-    const tryQuery = async (column: 'user_id' | 'id') => {
-      const withIsActive = await admin
-        .from('admin_users')
-        .select('id, user_id, role, role_name, is_active')
-        .eq(column, userId)
-        .maybeSingle();
-
-      if (!withIsActive.error && withIsActive.data) return withIsActive.data as any;
-
-      const withoutIsActive = await admin
-        .from('admin_users')
-        .select('id, user_id, role, role_name')
-        .eq(column, userId)
-        .maybeSingle();
-
-      if (!withoutIsActive.error && withoutIsActive.data) return withoutIsActive.data as any;
-      return null;
-    };
-
-    let data = await tryQuery('user_id');
-    if (!data) data = await tryQuery('id');
-    if (!data) return null;
-
-    if (Object.prototype.hasOwnProperty.call(data, 'is_active') && data.is_active === false) {
-      return null;
+    let result = await admin.from('admin_users')
+      .select('user_id, role, role_name, is_active')
+      .eq('user_id', userId).maybeSingle();
+    // The verified baseline predates is_active. Only this specific missing-column
+    // error permits the compatibility query; permission/network errors deny access.
+    if (result.error && ['42703', 'PGRST204'].includes(result.error.code) &&
+        result.error.message?.includes('is_active')) {
+      result = await admin.from('admin_users')
+        .select('user_id, role, role_name').eq('user_id', userId).maybeSingle();
     }
-
-    const roleName = normalizeAdminRole(data.role_name);
-    if (roleName) return roleName;
-    return normalizeAdminRole(data.role);
+    if (result.error || !result.data || result.data.user_id !== userId) return null;
+    const row = result.data as { role?: string; role_name?: string; is_active?: boolean };
+    if (row.is_active === false) return null;
+    const value = normalizeAdminRole(row.role_name || row.role);
+    const role = value === 'superadmin' ? 'super_admin' : value;
+    return ['super_admin', 'billing_admin', 'support_admin'].includes(role) ? role : null;
   } catch {
     return null;
   }
