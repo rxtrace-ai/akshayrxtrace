@@ -9,7 +9,8 @@ Baseline: repository `6e8d3096c460e302a04b894434fa8591cc6cbe17`; supplied catalo
 3. Enforce tenant ownership and complete, atomic packaging aggregation.
 4. Remove only the obsolete unit company/GTIN unique index. Retain company/serial uniqueness for both GS1 and PIC, matching existing scanner contracts.
 5. Correct ERP inserted counts and webhook audit compatibility.
-6. Add focused security/regression tests and record results.
+6. Require and atomically claim unit/SSCC request IDs; preserve recorded results and never automatically release uncertain operations.
+7. Add focused security/regression tests and record results in [VALIDATION.md](VALIDATION.md).
 
 ## Baseline strategy
 
@@ -24,7 +25,7 @@ Restore that reviewed baseline only into an isolated PostgreSQL 17/Supabase test
 - Live bodies are unavailable for tenant helpers, quota consumer, payment/webhook routines, activation routines, traceability and SSCC allocators. Do not replace those bodies based on a signature or fingerprint.
 - `refund_entitlement` is absent. A safe replacement requires the live consumption/period/top-up contract. No automatic refunds or counter resets may be invented.
 - End-to-end atomic generation/consumption/compensation requires that same contract; an HTTP retry guard alone does not satisfy it.
-- No isolated PostgreSQL service or Android scanner repository has been supplied. Mocked application tests cannot certify deployed RLS, SQL concurrency, hardware output or Android compatibility.
+- Isolated PGlite PostgreSQL fixtures now exercise the new SQL, including roles and constraints. A full Supabase baseline/native multi-connection PostgreSQL service and the Android scanner repository remain unavailable. Fixtures and mocked application tests cannot certify deployed RLS, financial SQL concurrency, hardware output or Android compatibility.
 - Production app revision, API exposed schemas and scheduler execution remain unverified.
 
 ## Deployment and rollback
@@ -34,3 +35,5 @@ Do not apply the new migrations until the isolated database tests and caller/per
 Deploy compatible SQL before application routes that require new RPCs. Roll back application code only to a version compatible with retained security restrictions; never automatically restore public financial/admin access. Retain additive structures on rollback. Reconcile affected operations rather than deleting records or resetting balances. Constraint changes must fail closed on incompatible schema or existing data; resolve conflicts separately, never delete duplicates automatically.
 
 Phase 0 is not complete until actual database role-denial, serialization, concurrency, compensation and payment regression tests pass.
+
+The new request ledger protects duplicate HTTP execution independently of that blocked financial transaction work. Processing records never expire automatically. The existing request ID links the ledger, generation batch and consumption request names; compensation still lacks an operation-linked verified database contract. Existing completed legacy replay records remain readable. Browser retry IDs survive retries while the page remains mounted, not a reload; clients must retain the same ID across uncertain outcomes.
