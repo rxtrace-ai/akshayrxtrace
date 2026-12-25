@@ -62,6 +62,19 @@ beforeAll(async () => {
     INSERT INTO audit_logs_archive VALUES ('${owner}','${owner}'),('${other}','${other}');
   `);
   await db.exec(migration('20261225010000_phase0_restrict_privileged_access.sql'));
+  await db.exec(`
+    CREATE TABLE pallets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, sscc text UNIQUE NOT NULL);
+    CREATE TABLE cartons(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, sscc text, pallet_id uuid);
+    CREATE TABLE boxes(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, sscc text, carton_id uuid, pallet_id uuid);
+    CREATE TABLE labels_units(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, gtin text, serial text NOT NULL, box_id uuid, code_mode text);
+    CREATE UNIQUE INDEX unique_unit_serial_per_company ON labels_units(company_id,serial);
+    CREATE UNIQUE INDEX idx_labels_units_company_gtin_unique ON labels_units(company_id,gtin);
+    GRANT ALL ON pallets,cartons,boxes,labels_units TO service_role;
+    INSERT INTO pallets(id,company_id,sscc) VALUES ('${owner}','${owner}','PA'),('${other}','${other}','PB');
+    INSERT INTO cartons(id,company_id,sscc) VALUES ('${owner}','${owner}','CA'),('${other}','${other}','CB');
+    INSERT INTO boxes(id,company_id,sscc) VALUES ('${owner}','${owner}','BA'),('${other}','${other}','BB');
+  `);
+  await db.exec(migration('20261225020000_phase0_serial_and_packaging_integrity.sql'));
 }, 30000);
 afterAll(async () => { await db?.close(); });
 
@@ -114,5 +127,52 @@ describe('Phase 0 SQL permissions', () => {
       await expect(db.query('SELECT future_private_fn()')).rejects.toThrow(/permission denied/);
       await expect(db.query("SELECT nextval('future_private_seq')")).rejects.toThrow(/permission denied/);
     });
+  });
+});
+
+describe('Phase 0 serialization and packaging SQL', () => {
+  it('allows multiple units for one GTIN and retains company serial identity', async () => {
+    await db.query(`INSERT INTO labels_units(company_id,gtin,serial,code_mode)
+      VALUES ($1,'01234567890128','S1','GS1'),($1,'01234567890128','S2','GS1')`,[owner]);
+    await expect(db.query(`INSERT INTO labels_units(company_id,gtin,serial) VALUES ($1,'other-gtin','S1')`,[owner])).rejects.toThrow(/unique/);
+    await db.query(`INSERT INTO labels_units(company_id,gtin,serial) VALUES ($1,'01234567890128','S1')`,[other]);
+  });
+  it('rejects duplicate PIC serials with null GTIN', async () => {
+    await db.query(`INSERT INTO labels_units(company_id,serial,code_mode) VALUES ($1,'PIC1','PIC')`,[owner]);
+    await expect(db.query(`INSERT INTO labels_units(company_id,serial,code_mode) VALUES ($1,'PIC1','PIC')`,[owner])).rejects.toThrow(/unique/);
+  });
+  it('rejects cross-company parent-child assignments even through direct server writes', async () => {
+    await expect(db.query('UPDATE boxes SET carton_id=$1 WHERE id=$2',[other,owner])).rejects.toThrow(/foreign key/);
+    await expect(db.query('UPDATE cartons SET pallet_id=$1 WHERE id=$2',[other,owner])).rejects.toThrow(/foreign key/);
+    await expect(db.query("UPDATE labels_units SET box_id=$1 WHERE company_id=$2 AND serial='S1'",[other,owner])).rejects.toThrow(/foreign key/);
+  });
+  it('denies aggregation RPC execution to client roles', async () => {
+    await asRole('authenticated', async () => {
+      await expect(db.query("SELECT phase0_aggregate($1,'unit','BA',ARRAY['S1'])",[owner])).rejects.toThrow(/permission denied/);
+    });
+  });
+  it('rejects a foreign parent and leaves all children untouched when any code is missing', async () => {
+    await asRole('service_role', async () => {
+      await expect(db.query("SELECT phase0_aggregate($1,'unit','BB',ARRAY['S1'])",[owner])).rejects.toThrow(/AGGREGATION_NOT_FOUND/);
+      await expect(db.query("SELECT phase0_aggregate($1,'unit','BA',ARRAY['S1','missing'])",[owner])).rejects.toThrow(/AGGREGATION_NOT_FOUND/);
+      expect((await db.query("SELECT box_id FROM labels_units WHERE company_id=$1 AND serial='S1'",[owner])).rows).toEqual([{box_id:null}]);
+    });
+  });
+  it('aggregates the complete hierarchy, returns actual counts and supports identical retry', async () => {
+    await asRole('service_role', async () => {
+      for (let repeat=0;repeat<2;repeat++) {
+        expect((await db.query("SELECT phase0_aggregate($1,'unit','BA',ARRAY['S1','S2']) AS count",[owner])).rows).toEqual([{count:2}]);
+      }
+      expect((await db.query("SELECT phase0_aggregate($1,'box','CA',ARRAY['BA']) AS count",[owner])).rows).toEqual([{count:1}]);
+      expect((await db.query("SELECT phase0_aggregate($1,'carton','PA',ARRAY['CA']) AS count",[owner])).rows).toEqual([{count:1}]);
+    });
+  });
+  it('rejects reassignment and duplicate submitted child codes', async () => {
+    await db.query("INSERT INTO boxes(company_id,sscc) VALUES ($1,'BA2')",[owner]);
+    await expect(db.query("SELECT phase0_aggregate($1,'unit','BA2',ARRAY['S1'])",[owner])).rejects.toThrow(/ALREADY_AGGREGATED/);
+    await expect(db.query("SELECT phase0_aggregate($1,'unit','BA',ARRAY['S1','S1'])",[owner])).rejects.toThrow(/INVALID_AGGREGATION_INPUT/);
+  });
+  it('prevents a linked parent from being moved to another company', async () => {
+    await expect(db.query('UPDATE boxes SET company_id=$1 WHERE id=$2',[other,owner])).rejects.toThrow(/foreign key/);
   });
 });
