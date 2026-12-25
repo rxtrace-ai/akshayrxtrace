@@ -51,7 +51,7 @@ export async function GET(req: Request) {
   }
 
   const companyId = company.id as string;
-  const actor = req.headers.get("x-actor") || user.email || user.id;
+  const actor = user.email || user.id;
   const auditBase = {
     companyId,
     actor,

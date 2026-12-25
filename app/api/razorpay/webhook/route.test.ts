@@ -25,6 +25,7 @@ const mockState = vi.hoisted(() => ({
     quote_id: "quote-1",
   } as any,
   rpcDuplicate: false,
+  rpcCalls: [] as Array<{ name: string; params: any }>,
   finalizeCalls: [] as any[],
   paymentIntentUpdates: [] as any[],
   subscriptionUpdates: [] as any[],
@@ -163,6 +164,7 @@ vi.mock("@/lib/supabase/admin", () => ({
         throw new Error(`Unexpected table ${table}`);
       },
       rpc: async (name: string, params: any) => {
+        mockState.rpcCalls.push({ name, params });
         if (name === "process_payment_intent_capture") {
           if (mockState.captureMode === "already_captured") {
             return { data: null, error: { message: "PAYMENT_INTENT_ALREADY_CAPTURED" } };
@@ -210,11 +212,48 @@ describe("POST /api/razorpay/webhook", () => {
     mockState.existingSubscription = null;
     mockState.orderPaymentIntent = { quote_id: "quote-1" };
     mockState.rpcDuplicate = false;
+    mockState.rpcCalls = [];
     mockState.finalizeCalls = [];
     mockState.paymentIntentUpdates = [];
     mockState.subscriptionUpdates = [];
     mockState.subscriptionInserts = [];
     mockState.captureMode = "already_captured";
+  });
+
+  it.each(['missing', 'invalid'])('rejects %s signature before any payment RPC or mutation', async mode => {
+    const payload = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_123', order_id: 'order_123', amount: 99900 } } } });
+    mockState.headerStore = new Headers(mode === 'invalid' ? { 'x-razorpay-signature': '0'.repeat(64) } : {});
+    const { POST } = await import('@/app/api/razorpay/webhook/route');
+    const response = await POST(new Request('http://localhost/api/razorpay/webhook', { method: 'POST', body: payload }));
+    expect(response.status).toBe(401);
+    expect(mockState.rpcCalls).toHaveLength(0);
+    expect(mockState.finalizeCalls).toHaveLength(0);
+    expect(mockState.paymentIntentUpdates).toHaveLength(0);
+    expect(mockState.subscriptionUpdates).toHaveLength(0);
+    expect(mockState.subscriptionInserts).toHaveLength(0);
+  });
+
+  it('rejects signed malformed JSON before any financial RPC', async () => {
+    const payload = '{invalid';
+    mockState.headerStore = new Headers({ 'x-razorpay-signature': signPayload(payload) });
+    const { POST } = await import('@/app/api/razorpay/webhook/route');
+    const response = await POST(new Request('http://localhost/api/razorpay/webhook', { method: 'POST', body: payload }));
+    expect(response.status).toBe(400);
+    expect(mockState.rpcCalls).toHaveLength(0);
+    expect(mockState.finalizeCalls).toHaveLength(0);
+  });
+
+  it('passes a verified capture through server RPCs before quote finalization', async () => {
+    mockState.captureMode = 'captured';
+    const payload = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_123', order_id: 'order_123', amount: 99900, notes: { company_id: 'untrusted-company' } } } } });
+    mockState.headerStore = new Headers({ 'x-razorpay-signature': signPayload(payload), 'x-razorpay-event-id': 'evt_capture' });
+    const { POST } = await import('@/app/api/razorpay/webhook/route');
+    const response = await POST(new Request('http://localhost/api/razorpay/webhook', { method: 'POST', body: payload }));
+    expect(response.status).toBe(200);
+    expect(mockState.rpcCalls.map(call => call.name)).toEqual(['process_razorpay_webhook_event', 'process_payment_intent_capture']);
+    expect(mockState.rpcCalls[1].params).toEqual({ p_razorpay_order_id: 'order_123', p_razorpay_payment_id: 'pay_123', p_amount_paise: 99900, p_correlation_id: 'webhook_evt_capture' });
+    expect(mockState.finalizeCalls).toHaveLength(1);
+    expect(mockState.finalizeCalls[0].quoteId).toBe('quote-1');
   });
 
   it("returns duplicate=true for replayed payment capture and remains safe", async () => {

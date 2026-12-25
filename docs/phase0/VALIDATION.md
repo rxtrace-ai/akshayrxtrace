@@ -1,5 +1,7 @@
 # Phase 0 implementation handoff
 
+Latest continuation and validation results: [FOLLOWUP.md](FOLLOWUP.md). The original implementation record below is retained for provenance.
+
 Branch: `phase0/security-integrity`. Baseline commit: `6e8d3096c460e302a04b894434fa8591cc6cbe17`. Evidence: supplied Supabase catalog snapshot captured 2026-12-25 14:25 UTC and repository callers/migrations. No production migration, data, configuration or permission changes were executed.
 
 **Phase 0 is partially implemented and is not ready for production deployment.** Missing live function bodies block the reproducible baseline, operation-linked compensation and financial transaction validation. The passing tests below do not remove those blockers.
