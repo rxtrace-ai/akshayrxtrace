@@ -115,7 +115,8 @@ export async function refundCanonicalEntitlement(params: {
   companyId: string;
   metric: CanonicalMetric;
   quantity: number;
-  requestId?: string;
+  requestId: string;
+  consumptionRequestId: string;
   supabase?: ReturnType<typeof getSupabaseAdmin>;
 }): Promise<OperationResult> {
   const supabase = params.supabase ?? getSupabaseAdmin();
@@ -123,7 +124,8 @@ export async function refundCanonicalEntitlement(params: {
     p_company_id: params.companyId,
     p_metric: params.metric,
     p_qty: params.quantity,
-    p_request_id: params.requestId || randomUUID(),
+    p_request_id: params.requestId,
+    p_consumption_request_id: params.consumptionRequestId,
   });
   if (error) throw error;
   const payload = Array.isArray(data) ? data[0] : data;

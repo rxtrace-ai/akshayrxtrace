@@ -1,3 +1,4 @@
+import { confirmedRejection } from '@/lib/erp/unitInsert';
 import { apiJson } from '@/lib/api/response';
 import { supabaseServer } from '@/lib/supabase/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
@@ -90,7 +91,7 @@ function isValidSSCC(sscc: string): boolean {
 }
 
 function isUniqueViolation(error: any) {
-  return error?.code === '23505' || String(error?.message || '').toLowerCase().includes('unique');
+  return error?.code === '23505';
 }
 
 async function fetchIdMapBySscc(
@@ -127,11 +128,11 @@ async function insertRowsWithDuplicateFallback<T extends { sscc: string }>(param
 
   const { error: batchError } = await admin.from(table).insert(rows as any[]);
   if (!batchError) {
-    return { inserted: rows.length, fatalError: null as string | null };
+    return { inserted: rows.length, canRefund: true, fatalError: null as string | null };
   }
 
   if (!isUniqueViolation(batchError)) {
-    return { inserted, fatalError: batchError.message || `Failed to import ${table}` };
+    return { inserted, canRefund: confirmedRejection(batchError.code), fatalError: batchError.message || `Failed to import ${table}` };
   }
 
   for (const row of rows) {
@@ -147,10 +148,10 @@ async function insertRowsWithDuplicateFallback<T extends { sscc: string }>(param
       continue;
     }
 
-    return { inserted, fatalError: rowError.message || `Failed to import ${table} row` };
+    return { inserted, canRefund: confirmedRejection(rowError.code), fatalError: rowError.message || `Failed to import ${table} row` };
   }
 
-  return { inserted, fatalError: null as string | null };
+  return { inserted, canRefund: true, fatalError: null as string | null };
 }
 
 async function consumeAndInsertLevel<T extends { sscc: string }>(params: {
@@ -191,14 +192,16 @@ async function consumeAndInsertLevel<T extends { sscc: string }>(params: {
     };
   }
 
-  const { inserted, fatalError } = await insertRowsWithDuplicateFallback({
+  const { inserted, fatalError, canRefund } = await insertRowsWithDuplicateFallback({
     admin,
     table,
     rows,
     results,
   });
 
-  const refundQty = rows.length - inserted;
+  results.imported += inserted;
+
+  const refundQty = canRefund ? rows.length - inserted : 0;
   if (refundQty > 0) {
     await refundEntitlementBatch({
       companyId,
@@ -206,12 +209,11 @@ async function consumeAndInsertLevel<T extends { sscc: string }>(params: {
         {
           usageType,
           quantity: refundQty,
+          requestId: batchItem.requestId,
         },
       ],
     });
   }
-
-  results.imported += inserted;
 
   if (fatalError) {
     return { fatalError, inserted, statusCode: 500, code: null };

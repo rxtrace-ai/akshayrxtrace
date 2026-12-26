@@ -256,7 +256,7 @@ describe("POST /api/razorpay/webhook", () => {
     expect(mockState.finalizeCalls[0].quoteId).toBe('quote-1');
   });
 
-  it("returns duplicate=true for replayed payment capture and remains safe", async () => {
+  it("replays idempotent payment finalization after duplicate webhook audit", async () => {
     const event = {
       event: "payment.captured",
       created_at: 1711497600,
@@ -292,7 +292,8 @@ describe("POST /api/razorpay/webhook", () => {
     expect(res.status).toBe(200);
     expect(json.ok).toBe(true);
     expect(json.duplicate).toBe(true);
-    expect(mockState.finalizeCalls).toHaveLength(0);
+    expect(mockState.rpcCalls.map(call => call.name)).toEqual(["process_razorpay_webhook_event", "process_payment_intent_capture"]);
+    expect(mockState.finalizeCalls).toHaveLength(1);
   });
 
   it("syncs subscription.authenticated without activating the quote", async () => {

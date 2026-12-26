@@ -1,9 +1,10 @@
+import { deleteConfirmedRows, insertConfirmedRows, requireRefund } from '@/lib/codeGeneration/compensation';
 import { generationOperation } from '@/lib/codeGeneration/operation';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { supabaseServer } from '@/lib/supabase/server';
 import { resolveCompanyIdFromRequest } from '@/lib/company/resolve';
-import { enforceEntitlement, refundEntitlement } from '@/lib/entitlement/enforce';
+import { enforceEntitlement } from '@/lib/entitlement/enforce';
 import { UsageType } from '@/lib/entitlement/usageTypes';
 import { computeGs1CheckDigit } from '@/app/lib/sscc';
 import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } from '@/lib/user/idempotency';
@@ -427,22 +428,22 @@ async function generate(req: Request) {
 
     const rollbackGeneration = async () => {
       if (insertedBoxIds.length > 0) {
-        await supabase.from('boxes').delete().in('id', insertedBoxIds);
+        await deleteConfirmedRows(supabase, 'boxes', authCompanyId, insertedBoxIds);
       }
       if (insertedCartonIds.length > 0) {
-        await supabase.from('cartons').delete().in('id', insertedCartonIds);
+        await deleteConfirmedRows(supabase, 'cartons', authCompanyId, insertedCartonIds);
       }
       if (insertedPalletIds.length > 0) {
-        await supabase.from('pallets').delete().in('id', insertedPalletIds);
+        await deleteConfirmedRows(supabase, 'pallets', authCompanyId, insertedPalletIds);
       }
       if (boxQuotaConsumed) {
-        await refundEntitlement({ companyId: authCompanyId, usageType: UsageType.BOX_LABEL, quantity: boxCount });
+        await requireRefund({ companyId: authCompanyId, usageType: UsageType.BOX_LABEL, quantity: boxCount, consumptionRequestId: `${requestKey}:box` });
       }
       if (cartonQuotaConsumed) {
-        await refundEntitlement({ companyId: authCompanyId, usageType: UsageType.CARTON_LABEL, quantity: cartonCount });
+        await requireRefund({ companyId: authCompanyId, usageType: UsageType.CARTON_LABEL, quantity: cartonCount, consumptionRequestId: `${requestKey}:carton` });
       }
       if (palletQuotaConsumed) {
-        await refundEntitlement({ companyId: authCompanyId, usageType: UsageType.PALLET_LABEL, quantity: palletCount });
+        await requireRefund({ companyId: authCompanyId, usageType: UsageType.PALLET_LABEL, quantity: palletCount, consumptionRequestId: `${requestKey}:pallet` });
       }
     };
 
@@ -487,7 +488,7 @@ async function generate(req: Request) {
           meta: { source: 'sscc_generate', reason_code: consumeCartons.code || 'QUOTA_EXCEEDED' },
         });
         if (palletQuotaConsumed) {
-          await refundEntitlement({ companyId: authCompanyId, usageType: UsageType.PALLET_LABEL, quantity: palletCount });
+          await requireRefund({ companyId: authCompanyId, usageType: UsageType.PALLET_LABEL, quantity: palletCount, consumptionRequestId: `${requestKey}:pallet` });
         }
         const response = errorResponse(consumeCartons.code || 'QUOTA_EXCEEDED', 'Quota exceeded. Please purchase add-ons.', 403);
         return NextResponse.json(response.payload, { status: response.status });
@@ -513,10 +514,10 @@ async function generate(req: Request) {
           meta: { source: 'sscc_generate', reason_code: consumeBoxes.code || 'QUOTA_EXCEEDED' },
         });
         if (cartonQuotaConsumed) {
-          await refundEntitlement({ companyId: authCompanyId, usageType: UsageType.CARTON_LABEL, quantity: cartonCount });
+          await requireRefund({ companyId: authCompanyId, usageType: UsageType.CARTON_LABEL, quantity: cartonCount, consumptionRequestId: `${requestKey}:carton` });
         }
         if (palletQuotaConsumed) {
-          await refundEntitlement({ companyId: authCompanyId, usageType: UsageType.PALLET_LABEL, quantity: palletCount });
+          await requireRefund({ companyId: authCompanyId, usageType: UsageType.PALLET_LABEL, quantity: palletCount, consumptionRequestId: `${requestKey}:pallet` });
         }
         const response = errorResponse(consumeBoxes.code || 'QUOTA_EXCEEDED', 'Quota exceeded. Please purchase add-ons.', 403);
         return NextResponse.json(response.payload, { status: response.status });
@@ -524,23 +525,9 @@ async function generate(req: Request) {
       boxQuotaConsumed = true;
     }
 
-    const insertedPallets = palletDrafts.length
-      ? ((await supabase.from('pallets').insert(palletDrafts).select()).data as PalletRow[] | null) ?? []
-      : [];
+    const insertedPallets = await insertConfirmedRows<PalletRow>(supabase, 'pallets', palletDrafts, rollbackGeneration);
 
     insertedPalletIds.push(...insertedPallets.map((row) => row.id || '').filter(Boolean));
-
-    if (palletDrafts.length && insertedPallets.length !== palletDrafts.length) {
-      await updateCodeGenerationBatch({
-        batchId: batchLogId,
-        status: 'FAILED',
-        generatedQty: 0,
-        failedQty: totalSSCCCount,
-        meta: { source: 'sscc_generate', error: 'Failed to insert all pallet SSCC labels' },
-      });
-      await rollbackGeneration();
-      throw new Error('Failed to insert all pallet SSCC labels');
-    }
 
     const palletIdByIndex = insertedPallets.map((row) => row.id || null);
     const cartonsToInsert: CartonRow[] = [];
@@ -553,23 +540,9 @@ async function generate(req: Request) {
       }
     }
 
-    const insertedCartons = cartonsToInsert.length
-      ? ((await supabase.from('cartons').insert(cartonsToInsert).select()).data as CartonRow[] | null) ?? []
-      : [];
+    const insertedCartons = await insertConfirmedRows<CartonRow>(supabase, 'cartons', cartonsToInsert, rollbackGeneration);
 
     insertedCartonIds.push(...insertedCartons.map((row) => row.id || '').filter(Boolean));
-
-    if (cartonsToInsert.length && insertedCartons.length !== cartonsToInsert.length) {
-      await updateCodeGenerationBatch({
-        batchId: batchLogId,
-        status: 'FAILED',
-        generatedQty: 0,
-        failedQty: totalSSCCCount,
-        meta: { source: 'sscc_generate', error: 'Failed to insert all carton SSCC labels' },
-      });
-      await rollbackGeneration();
-      throw new Error('Failed to insert all carton SSCC labels');
-    }
 
     let insertedCartonIndex = 0;
     const boxesToInsert: BoxRow[] = [];
@@ -591,23 +564,9 @@ async function generate(req: Request) {
       }
     }
 
-    const insertedBoxes = boxesToInsert.length
-      ? ((await supabase.from('boxes').insert(boxesToInsert).select()).data as BoxRow[] | null) ?? []
-      : [];
+    const insertedBoxes = await insertConfirmedRows<BoxRow>(supabase, 'boxes', boxesToInsert, rollbackGeneration);
 
     insertedBoxIds.push(...insertedBoxes.map((row) => row.id || '').filter(Boolean));
-
-    if (boxesToInsert.length && insertedBoxes.length !== boxesToInsert.length) {
-      await updateCodeGenerationBatch({
-        batchId: batchLogId,
-        status: 'FAILED',
-        generatedQty: 0,
-        failedQty: totalSSCCCount,
-        meta: { source: 'sscc_generate', error: 'Failed to insert all box SSCC labels' },
-      });
-      await rollbackGeneration();
-      throw new Error('Failed to insert all box SSCC labels');
-    }
 
     await updateCodeGenerationBatch({
       batchId: batchLogId,

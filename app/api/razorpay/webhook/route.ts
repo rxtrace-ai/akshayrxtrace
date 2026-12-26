@@ -452,19 +452,13 @@ export async function POST(req: Request) {
       p_payload: event,
       p_correlation_id: correlationId,
     });
-    if (webhookEventError) {
+    if (webhookEventError || (webhookResult as any)?.success === false) {
       console.error("Webhook event RPC error:", webhookEventError);
       return jsonResponse({ ok: false, error: "WEBHOOK_EVENT_RPC_FAILED", event_id: eventId }, 500);
     }
 
-    if (Boolean((webhookResult as any)?.duplicate) && !eventType.startsWith("invoice.")) {
-      return jsonResponse({
-        ok: true,
-        event_id: eventId,
-        duplicate: true,
-        event_type: eventType,
-      });
-    }
+    // Database event processing is idempotent, but a previous HTTP attempt may
+    // have timed out before capture/finalization. Replay those idempotent steps.
 
     if (eventType === "payment.captured" || eventType === "order.paid") {
       const payment = event?.payload?.payment?.entity;

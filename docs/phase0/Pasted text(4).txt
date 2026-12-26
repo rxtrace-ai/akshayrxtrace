@@ -1,0 +1,441 @@
+# RxTrace: local-to-live database reconciliation
+
+## A. Executive conclusion
+
+**The live database has critical security and application-compatibility problems. Phase 0 is blocked.**
+
+The supplied metadata confirms that:
+
+1. **33 public tables have RLS disabled**, including administrative roles, payment records, quotas, user profiles and integration-token storage. These tables also grant substantial privileges to `anon` and `authenticated`.
+2. **Normal bulk GS1 serialization is blocked by a live unique index on `(company_id, gtin)`**. Different serial numbers do not avoid this restriction.
+3. **`refund_entitlement` is missing live**, although the application calls it when generation or import operations need compensation.
+4. **The webhook audit route requests six columns missing from the live table.**
+5. **31 public `SECURITY DEFINER` function signatures are executable by `anon`.** Their live bodies were not included, so internal authorization cannot be certified.
+6. **Only 25 of 134 timestamped local migrations are recorded**, although many objects introduced by later migrations exist live.
+
+The metadata also corrects earlier uncertainties: `companies`, `user_profiles`, `handsets`, `quota_allocations`, `packaging_hierarchy` and `full_trace_hierarchy` **do exist live**. Their absence from local creation history is a reproducibility problem, not proof that production lacks them.
+
+**No code, migrations, database objects, permissions or production data were changed.**
+
+## B. Verification status
+
+Evidence:
+
+- [Live metadata export](</C:/Users/Thinkpad/.codex/attachments/54f4b57f-494a-423b-a543-82969f038cb2/Pasted text.txt>)
+- Metadata captured: **25 December 2026, 14:25:02 UTC**
+- PostgreSQL: **17.6**
+- Local commit: `6e8d3096c460e302a04b894434fa8591cc6cbe17`
+- Repository remained unchanged.
+
+“Live” below means **verified in that supplied snapshot**, not a new database connection.
+
+| Area | Status | What is established |
+|---|---|---|
+| Tables, columns, defaults, nullability | **Verified** | Catalog metadata supplied |
+| Constraints and indexes | **Verified** | Definitions and validation/readiness flags supplied |
+| RLS policies and effective role privileges | **Verified** | Policy expressions, roles and effective privileges supplied |
+| Function identities and properties | **Verified** | Signatures, return types, owner, security mode, search path, volatility, execution permissions and fingerprints |
+| Exact live function implementation | **Partially verified** | Fingerprints supplied; function bodies omitted |
+| Migration ledger | **Verified** | 25 recorded versions |
+| Whether every historical migration actually ran | **Not verified** | Object existence cannot establish migration provenance |
+| Current production application version | **Not verified** | Repository commit is known; deployed application commit is not |
+| Successful production transactions | **Not verified** | No functional or mutation tests performed |
+| Data consistency and balances | **Not verified** | No customer records inspected |
+| API exposed-schema configuration | **Not verified** | Database privileges are confirmed; external HTTP reachability was not tested |
+| Scheduled reset execution | **Partially verified** | Local schedule and live RPC exist; deployed scheduler execution is unverified |
+| Hardware, scanner deployment and regulatory integrations | **Not verified** | No hardware or external integration acceptance evidence |
+
+The export reports `transaction_read_only=off`. This describes the SQL Editor session; it does **not** show that the metadata query modified anything.
+
+### Verified inventory
+
+| Object | `public` schema | All exported non-system schemas |
+|---|---:|---:|
+| Tables | 81 | 123 |
+| Table columns | 962 | 1,361 |
+| Function signatures | 75 | 184 |
+| Views | 3 | 6 |
+| Materialized views | 0 | 0 |
+| Indexes | 349 | 493 |
+| Sequences | 4 | 6 |
+| Non-internal triggers | 20 | 33 |
+| RLS policies | 71 | 71 |
+| Recorded migrations | — | 25 |
+
+Additional findings:
+
+- Public tables with RLS enabled: **48**
+- Public tables with RLS disabled: **33**
+- Public tables with forced RLS: **0**
+- Public definer-function signatures executable by `anon`: **31**
+- Invalid/not-ready public indexes: **none reported**
+- Unvalidated public constraint: **`scan_logs_handset_id_fkey`**
+
+These counts supersede the previous audit’s static declaration counts.
+
+## C. Comparison tables
+
+### Migration reconciliation
+
+| Category | Exact result | Interpretation |
+|---|---|---|
+| Local SQL files | 135 | Includes one nonstandard helper |
+| Timestamped local migrations | 134 | Eligible for version comparison |
+| Matching live ledger versions | 25 | Recorded as applied; current definitions may subsequently have changed |
+| Local versions absent from ledger | 109 | **Unrecorded**, not necessarily wholly unapplied |
+| Live ledger versions absent locally | 0 | Every recorded version has a corresponding local filename |
+| Recorded interval | `20251213155702` through `20260127010000` | All 25 timestamped local migrations in this interval are recorded |
+| Unrecorded interval | `20260128010000` through `20261022120000` | All 109 timestamped local migrations in this interval lack ledger entries |
+| Manual helper | `RUN_IF_TRIAL_FAILS_apply_trial_schema.sql` | Not a normal timestamped migration |
+
+For example, generation batches, scanner idempotency, subscription quota periods and October scan-log changes are visible live despite their associated versions being absent from the ledger.
+
+**Conclusion:** the ledger does not account for the current schema. The evidence cannot distinguish manual SQL execution, another deployment mechanism, restored schema or altered historical files.
+
+#### Important migration effects
+
+All filenames below are under `supabase/migrations/`.
+
+| Migration | Live evidence | Finding |
+|---|---|---|
+| `20251213155702_final_company_schema.sql` | Recorded; `companies` exists | Local file is empty, so it cannot reproduce the live company schema |
+| `20260121010000_priority1_production_schema.sql` | Recorded; packaging tables exist | Existing table shapes differ from its creation declarations; `IF NOT EXISTS` does not reconcile them |
+| `20260201120000_drop_labels_units_company_gtin_unique.sql` | Unrecorded; targeted index still exists and is valid | Intended correction is not present in the snapshot |
+| `20260308010000_fix_unit_serial_gs1_uniqueness.sql` | Target company/GTIN/serial constraint exists, but broader indexes also remain | Partial/mixed uniqueness effects |
+| `20260301173000_phase2_canonical_entitlement_service.sql` | Consumer exists; refund/reset RPCs absent | Not equivalent to the full local migration outcome |
+| `20260306133000_disable_usage_events_aggregation_trigger.sql` | Aggregation trigger absent | Desired trigger state exists, but execution provenance is unknown |
+| `20260315170000_repair_invite_entitlement_routines_without_body_introspection.sql` | New invitation signatures exist | Later routine state exists without ledger recording |
+| `20260317162000_phase7_webhook_finalization.sql` | Both payment-capture overloads exist | Legacy overload remains |
+| `20260317180000_phase9_invoice_immutability.sql` | Invoice update trigger exists and is enabled | Trigger presence verified; body equivalence is not |
+| `20260927090000_remove_trial_default_free_subscription.sql` | Trial tables absent; free-plan routines present | Some intended effects exist, while legacy trial routines/trigger remain |
+| `20260929120000_subscription_cycle_quota_architecture.sql` | Period table and restricted reset/allocation RPCs exist | Significant later architecture is deployed without ledger recording |
+| `20261021120000_repair_scan_log_display_fields.sql` | `status`, `handset_id` and unvalidated handset FK exist | Relevant schema effect matches; historical rows remain unvalidated |
+
+**Unsafe to replay blindly:** the entire unrecorded sequence. It includes destructive cleanup, plan-data changes, trial removal, overload drops using `CASCADE`, backfills and verification writes. In particular, `20260129050000_verify_audit_logs_immutability.sql` inserts audit records.
+
+**Clean reconstruction remains impossible from the checked-in history alone.** Missing baselines and dependency-order defects remain, and the live schema contains additional objects.
+
+### Table 1 — Objects and application compatibility
+
+Metadata evidence refers to sections `03_relations`, `04_columns`, `05_constraints`, `06_indexes`, `10_triggers` and `11_views`.
+
+| Object | Local expectation | Live state | Match status | Risk | Action |
+|---|---|---|---|---|---|
+| `companies` | Tenant master used throughout application | Exists; UUID PK; `user_id` UUID FK to `auth.users`; required company/contact/address fields | Partial | Three unique constraints/indexes enforce the same `user_id`; ownership model permits one company per owner | Preserve baseline; document multi-company membership model |
+| `user_profiles` | Profile persistence and auth trigger | Exists; `email` and `full_name` required without defaults; nullable `user_id` FK; RLS off | Partial | Profile data unprotected at database role level; partial profile inserts require care | Secure access; reconcile trigger and insert contracts |
+| `admin_users` | Protected role assignment; optional `is_active` support | Exists; `role`, `role_name`, `user_id`; no `is_active`; RLS off | Unsafe | Authorization source is writable by untrusted database roles | Protect role tables before relying on RBAC |
+| `seats` | Tenant seats with active/pending lifecycle | Exists; auth-user FK and status/role checks | Partial | Unique active/pending email index uses raw email; `normalized_email` is not its key | Test case-normalized invitation uniqueness |
+| `seat_invitations` | Tokens linked to tenant and seat | Exists; unique token hash; unique company/email | Partial | `seat_id` is required but lacks a live FK; uniqueness spans all invitation statuses | Reconcile reinvitation behavior and relationship integrity |
+| `plants` | Tenant plants, lifecycle and name uniqueness | Exists; status checks and two name-uniqueness rules | Partial | Normalized name uniqueness spans inactive plants too; activation body unverified | Align reactivation/name-reuse rules |
+| `skus` | Tenant product master | Exists; tenant/SKU uniqueness duplicated; GTIN partial unique index | Partial | No live company FK; redundant constraints | Preserve identifiers; add integrity only after validation |
+| `unit_sku_master` | Batch/date-based unit master | Exists; required batch/expiry; nullable MFD/MRP/GTIN; checks and active business-key index | Mostly structural match | Nullability differs from required unit-label fields | Verify explicit conversion/default rules |
+| `labels_units` | Many serials per GTIN | Valid unique index on **`(company_id, gtin)`** remains | **Mismatch—broken** | Second unit for the same non-null GTIN/company is rejected | Replace the obsolete restriction through an approved reconciliation package |
+| `labels_units` serial identity | GS1 identity: company/GTIN/serial | Also has unique `(company_id, serial)` | Mismatch | Serial reuse across different GTINs is rejected; scanner currently uses that broader identity | Agree identity contract before relaxing constraints |
+| `labels_units` types | Payload and product dates from generation/import | `serial varchar(100)`; GTIN nullable `varchar(14)`; MFD/expiry `date`; MRP `numeric(10,2)` required; both payload fields required | Partial | Required values must be supplied even where SKU master permits nulls | Test GS1/PIC and import mappings |
+| `boxes` | Unique SSCC and tenant FK in creation migration | Nullable `varchar(18)` SSCC; **no unique SSCC index**; no company FK | Mismatch | Duplicate SSCC and invalid tenant references are not excluded | Reconcile identity and tenant constraints |
+| `cartons` | Unique SSCC and tenant/product relationships | No SSCC uniqueness; no company or SKU FK | Mismatch | Duplicate codes and weak referential integrity | Add validated, tenant-aware integrity later |
+| `pallets` | SSCC identity and tenant relationships | Required SSCC with global uniqueness; redundant company/SSCC index; no company FK | Partial | Packaging levels enforce different identity guarantees | Align all levels without changing existing identifiers |
+| Parent-child packaging | Tenant-safe hierarchy | UUID parent FKs exist but do not bind child/parent company together | Unsafe partial match | Cross-company relationships remain possible | Enforce tenant equality transactionally and structurally |
+| `scan_logs` | Durable parsed scan history | Exists; bigint ID; JSON metadata/parsed data; status and handset fields present | Structural match | Handset FK is `NOT VALID`; historical consistency unverified | Preserve history; validate separately |
+| Scanner registry/idempotency | Atomic duplicates and request deduplication | Tables and scan RPC exist; registry PK `(company_id, serial)` | Partial | Identity differs from intended GS1 company/GTIN/serial model | Align with final serial identity |
+| `handsets` | Device lifecycle and activation | Exists; required unique `device_fingerprint`; partial company/device index | Partial | Local activation implementations must satisfy required fingerprint and index inference | Inspect live activation body; test atomic activation |
+| Handset token tables | V2 tenant token lifecycle | Both legacy and V2 tables exist; legacy tokens have RLS off and broad privileges | Unsafe | Legacy token access remains exposed at role level | Verify consumers, then restrict legacy access |
+| Generation batches | Request identity and output accounting | Exists; unique non-null company/request ID; quantity/status checks | Structural match with application risk | Existing batch row does not prevent repeated execution | Add an atomic operation claim/result lifecycle |
+| ERP import sessions | Import tracking and idempotency | Exists; company/type/key uniqueness and quantity checks | Unsafe partial match | RLS off; application bulk-success counting defect remains | Correct accounting and restrict ledger access |
+| `usage_counters` | Period usage totals | Exists; date periods; nonnegative quantity; unique company/metric/start | Structural match, unsafe permissions | Untrusted roles can alter counters | Protect writer contract |
+| `quota_allocations` | Authoritative allocation ledger | Exists; subscription FK and allocation-key indexes | Partial | No company FK, no nonnegative amount check; RLS off | Secure ledger, then validate data and constraints |
+| Subscription tables | Current template/version/period architecture | Templates, versions, subscriptions and period snapshots exist | Partial | Legacy and canonical objects coexist; function bodies not established | Preserve rules; reconcile current contract |
+| `quotes` | Trusted price and ownership snapshot | Exists; company/user UUID fields without FKs; RLS off | Unsafe | Quote contents and ownership identifiers lack adequate protection | Restrict writes and validate relationships |
+| `payment_intents` | Provider correlation and capture state | Exists; quote FK and provider identifiers; duplicate quote-uniqueness indexes | Unsafe partial match | RLS off; payment records are role-writable | Restrict all payment mutations |
+| `billing_invoices` | Financial records and immutability | Exists; amounts/status checks; update trigger enabled; RLS enabled with no policies | Partial | API roles default-denied for normal rows; service writes bypass RLS; deletion protection not demonstrated by update trigger | Review grants and actual immutable-function body |
+| `webhook_events` | Rich processing/audit ledger | Only `id,event_id,event_type,payload,processed,created_at` | **Mismatch** | Current webhook audit query fails; local webhook body expects another layout | Recover live body and reconcile schema together |
+| `audit_logs` | Tenant audit history and immutable records | Exists; update/delete triggers; no company FK; public insert policy | Unsafe | Audit injection and broad view access undermine trust | Secure insertion/read paths; preserve existing logs |
+| `packaging_hierarchy` | Recall/report relationship source | Exists; UUID PK and text parent/child codes; no relationship uniqueness/FKs | Present, undocumented baseline | Can diverge from UUID packaging links | Establish one authoritative hierarchy |
+| `full_trace_hierarchy` | RPC used by trace export | Exists with matching two arguments and expected four output columns | Signature match | Traversal and tenant filtering in body unknown | Recover body and test forward/backward traversal |
+| `company_bonus_quota` | Referenced by local bonus mutation implementation | Absent | Mismatch | Current bonus RPC body must be inspected before declaring route operational | Reconcile intended ledger, not blindly create a legacy table |
+| `error_logs` | Previously identified local reference | Absent; reference is **commented-out optional code** | Not an active dependency | Previous audit overstated this as a runtime schema gap | No table creation justified by this evidence |
+
+**Important correction:** live `(company_id, serial)` uniqueness currently protects PIC serial duplication. The earlier nullable-GTIN concern applies to the intended narrower constraint alone; it is **not a demonstrated live PIC uniqueness hole**.
+
+#### Objects outside checked-in creation coverage
+
+The following 18 live public tables have no checked-in `CREATE TABLE` definition:
+
+`codes`, `companies`, `company_handsets`, `company_seats`, `generated_labels`, `generation_jobs`, `handset_tokens`, `handsets`, `integrations`, `packaging_hierarchy`, `packaging_rules`, `printers`, `product_batches`, `quota_allocations`, `scan_logs_backup_20261021`, `sscc_counters`, `strips_map`, `user_profiles`.
+
+Their origin is unknown. They must not be deleted merely because migration coverage is missing.
+
+Twelve historically declared tables are absent live:
+
+`alert_history`, `alert_rules`, `company_add_ons`, `company_discounts`, `company_plant_entitlement_overrides`, `company_seat_entitlement_overrides`, `company_trials`, `credit_notes`, `quota_usage_events`, `refunds`, `subscription_plans`, `trial_reset_logs`.
+
+Some absences are compatible with later retirement. **Do not recreate all twelve automatically.**
+
+### Table 2 — Functions, signatures and callers
+
+Notation:
+
+- `A/U/S`: effective execution allowed to `anon`, `authenticated`, `service_role`.
+- `U/S`: authenticated and service roles only.
+- `S`: service role only.
+- `timestamptz`: PostgreSQL `timestamp with time zone`.
+- All listed existing functions are owned by **`postgres`**.
+- They are **VOLATILE** unless noted.
+- “Match” means argument/result contract, **not verified body equivalence**.
+
+| Function and signature | Local caller | Live signature/result | Permissions and security | Match status | Action |
+|---|---|---|---|---|---|
+| `consume_entitlement(uuid, entitlement_key_enum, integer, text)` | `lib/entitlement/canonical.ts:103` | Matches; `jsonb` | A/U/S; definer; `public` path | Signature match; unsafe exposure | Inspect authorization and restrict trusted writer |
+| `refund_entitlement(uuid, entitlement_key_enum, integer, text)` | `lib/entitlement/canonical.ts:122` | **Absent** | None | **Broken caller contract** | Restore an approved operation-linked refund contract |
+| `apply_cycle_reset(uuid,timestamptz,timestamptz)` | Historical SQL webhook/entitlement functions | **Absent** | None | Historical dependency unresolved | Inspect surviving bodies; do not assume current cron needs it |
+| `get_company_entitlement_snapshot(uuid,timestamptz)` | Canonical entitlement helper and handset/webhook routes | Matches; `jsonb`; one default argument | U/S; definer; `public` | Signature match | Verify company authorization and eligibility semantics |
+| `process_payment_intent_capture(text,text,integer,text)` | Razorpay webhook and `lib/billing/razorpayReconcile.ts` | Matches; `jsonb`; final argument defaulted | A/U/S; definer; no fixed path | Current named caller matches | Restrict execution; review capture validation |
+| `process_payment_intent_capture(text,text,integer)` | Historical variant | Exists; `jsonb` | A/U/S; definer; no fixed path | Extra overload | Review dependencies; do not drop blindly |
+| `process_razorpay_webhook_event(text,text,jsonb,text)` | `app/api/razorpay/webhook/route.ts:449` | Matches; `jsonb` | A/U/S; definer; `public` | Signature matches, table contract unresolved | Inspect live body against actual webhook table |
+| `finalize_paid_quote(uuid,uuid,uuid,text)` | `lib/billing/finalizeQuoteInternal.ts:112` | Matches; `jsonb`; three defaults | A/U/S; definer; `public` | Signature match; privileged exposure | Bind trusted caller and expected ownership |
+| `next_sscc_serial_refs(integer)` | `app/api/sscc/generate/route.ts:144` | Matches; table of `serial_ref_digits text` | A/U/S; definer; no fixed path | Signature match | Restrict allocation and bound requests |
+| `allocate_sscc_serials(text,integer)` | No current literal RPC caller found | Exists; `bigint` | Separate live allocator | Undocumented local baseline | Recover definition and identify consumers |
+| `consume_quota_and_insert_unit_labels(uuid,integer,jsonb,timestamptz)` | Historical SQL helper | Exists; `ok,error,inserted_ids` | A/U/S; definer; no fixed path | Legacy helper present | Verify dependencies before retention/retirement |
+| `consume_quota_and_insert_sscc_labels(uuid,integer,jsonb,timestamptz)` | Historical SQL helper | Exists; same result shape | A/U/S; definer; no fixed path | Legacy helper present | Same |
+| `activate_plant_atomic(uuid,uuid,text,text,text,text)` | `app/api/user/plants/route.ts:78` | Matches; `jsonb` | A/U/S; definer; `public` | Body unresolved | Check local missing-record-field defect against live body |
+| `get_plant_entitlement(uuid,timestamptz)` | Plant entitlement logic | Exists; allocated/active/remaining/blocked/reason | A/U/S; definer; `public` | Contract present | Verify eligibility logic |
+| `get_seat_entitlement(uuid)` | Seat entitlement logic | Exists; `jsonb` | A/U/S; definer; `public` | Current one-argument form present | Verify result contract and authorization |
+| `create_seat_invitation_atomic(uuid,text,uuid,uuid[],text)` | `app/api/admin/seats/invite/route.ts:65` | Named keys match; `jsonb` | A/U/S; definer; `public, extensions` | Current caller matches | Verify actor binding |
+| `create_seat_invitation_atomic(uuid,text,text,uuid)` | Compatibility variant | Exists; `jsonb` | A/U/S; definer; `public` | Additional overload | Identify consumers |
+| `accept_seat_invitation(text,uuid,text)` | `app/api/user/seats/invitations/accept/route.ts:66` | Matches; `jsonb` | A/U/S; definer; `public` | Current caller matches | Verify token, email and actor checks |
+| `accept_seat_invitation(text,uuid)` | Compatibility variant | Exists; `jsonb` | A/U/S; definer; `public` | Additional overload | Retain until consumers established |
+| `accept_seat_invitation_atomic(...)` | Older migration contract | Absent | None | Not a current literal application caller | Do not classify current acceptance route as broken on this basis |
+| `deactivate_seat_atomic(uuid,uuid,uuid)` | User seat-deactivation route | Matches; `jsonb` | A/U/S; definer; `public` | Signature match | Verify actor authorization |
+| `activate_handset_v2(text,text,text,text,text,uuid)` | Handset activation route | Matches; token/company/handset/count/expiry table | A/U/S; definer; `public` | Signature match | Inspect fingerprint/index handling and token locking |
+| `record_scanner_serial_scan(uuid,text)` | `lib/scanner/logging.ts:143` | Matches; duplicate flag, first scan time, count | A/U/S; invoker; no fixed path | Signature match | Maintain trusted access and align serial identity |
+| `full_trace_hierarchy(uuid,text)` | `app/api/reports/trace/route.ts:83` | Matches; level/code/parent-level/parent-code table | A/U/S; invoker; no fixed path | Signature/result match | Verify body, completeness and tenant filtering |
+| `activate_default_free_subscription(uuid)` | Company setup action | Matches; UUID | S; definer; `public` | Correctly restricted contract | Verify transaction behavior with company creation |
+| `allocate_paid_subscription_period(uuid,timestamptz,timestamptz)` | Razorpay webhook | Matches; `jsonb` | S; definer; `public` | Correctly restricted contract | Verify period/idempotency behavior |
+| `run_universal_subscription_reset(timestamptz)` | Internal subscription-reset route | Matches; `jsonb` | S; definer; `public` | Correctly restricted contract | Verify deployed schedule and reset outcomes |
+
+The current four-argument payment-capture callers supply `p_correlation_id`; their named argument set distinguishes them from the three-argument variant. **The overloads do not by themselves prove those current calls fail.**
+
+`admin_company_bonus_quota_mutation` has:
+
+- A live eleven-argument signature matching the current route’s named keys.
+- A separate live legacy nine-argument signature.
+- Both are definer functions with no fixed search path and A/U/S execution.
+
+The underlying `company_bonus_quota` relation is absent. Without the live bodies, it is not possible to prove whether either routine still references it.
+
+#### Fingerprint evidence
+
+These fingerprints identify the supplied live definitions. They **cannot be compared directly with hashes of raw migration text**: `pg_get_functiondef` includes PostgreSQL’s reconstructed definition format.
+
+| Live function | Definition fingerprint |
+|---|---|
+| `consume_entitlement` | `897dc8ab4ae8b2936275df2dc8aa64cb` |
+| `get_company_entitlement_snapshot` | `ca9ca2b9fc2be8099af4e4cba008f8b8` |
+| Payment capture, four arguments | `5945d35cf4f72ec75a17d36462ffb0e8` |
+| Payment capture, three arguments | `ace2516af244dd4ad8c5fed644e02d0d` |
+| `process_razorpay_webhook_event` | `d0d3de6d5e657de721a36d359f6ad65e` |
+| `finalize_paid_quote` | `f8a5f93915e243411c7a033954b8f218` |
+| `next_sscc_serial_refs` | `92ab24de71511ec15b304e5aabcdd532` |
+| `activate_plant_atomic` | `a5e0a2ba796e7de58f2e14c67de78399` |
+| `activate_handset_v2` | `b61c1a6b46a1bc7c2ef88785a436ae1e` |
+| Invitation creator, five arguments | `0cb28ec1488e73a40ab3061aedc4ae7d` |
+| Invitation acceptance, three arguments | `3bf06663ee78b70fe165bc69eb7453c0` |
+| `full_trace_hierarchy` | `d00baf979bfaa11eb4573ef74046abf4` |
+| `run_universal_subscription_reset` | `bdbf3a2f1c90aea98a9f7f9b20eced0d` |
+
+No body-equivalence claim is justified yet.
+
+### Table 3 — RLS, privileges and tenant protection
+
+Here, **CRUD** means SELECT/INSERT/UPDATE/DELETE privileges. Privileges alone do not override enabled RLS. `service_role` has `BYPASSRLS=true`; `anon` and `authenticated` do not.
+
+| Table/object | RLS status | Effective privileges | Tenant protection | Risk | Action |
+|---|---|---|---|---|---|
+| `admin_users`, `admin_roles` | Disabled | A/U/S CRUD and TRUNCATE | None at RLS layer | Critical authorization-source exposure | Restrict role administration |
+| `user_profiles` | Disabled | A/U/S CRUD and TRUNCATE | None | Cross-user profile access/modification | Add explicit user-scoped protection |
+| `quotes`, `payment_intents`, `payment_events`, `webhook_events`, `billing_events` | Disabled | A/U/S CRUD and TRUNCATE | None | Financial state and event integrity | Service-controlled mutations |
+| `quota_allocations`, `quota_balances`, `usage_counters`, `usage_events`, `entitlement_operation_log` | Disabled | A/U/S CRUD and TRUNCATE | None | Quota manipulation and reconciliation corruption | Restrict writers; tenant-safe reads where required |
+| `erp_import_sessions`, `user_idempotency_keys`, `admin_idempotency_keys` | Disabled | A/U/S CRUD and TRUNCATE | None | Replay/accounting records are not protected | Secure operation ledgers |
+| `handset_tokens` | Disabled | A/U/S CRUD and TRUNCATE | No company column in legacy table | Legacy token confidentiality/integrity risk | Restrict access and review consumers |
+| Zoho token/config/mapping tables | Disabled | A/U/S CRUD and TRUNCATE | None | Integration credentials/configuration at risk | Restrict all client-role access |
+| `subscription_plan_templates`, add-ons/coupons/discounts | Disabled | A/U/S CRUD and TRUNCATE | No protected catalog writer | Pricing/catalog manipulation | Separate read permissions from administrative writes |
+| `companies` | Enabled, not forced | Broad grants; owner/service policies | Owner-scoped predicates | Duplicate policies; owner update privileges cover sensitive columns too | Review column-level update contract |
+| `labels_units`, `boxes`, `cartons`, `pallets`, `scan_logs` | Enabled, not forced | Broad grants; member/owner/service policies | Depends partly on live-only `is_company_member()` | Helper body unknown; service routes bypass policies | Inspect helper and enforce route tenant checks |
+| `skus`, `unit_sku_master` | Enabled | Owner-company policies | Owner-centric | Seat access needs verification | Test owner and each seat role |
+| `seats`, invitations, plants | Enabled | Self/owner policies plus service access as applicable | Partial role-specific protection | Definer functions have broader callable surface | Review RPC and policy authorization together |
+| `handsets`, `packaging_hierarchy`, several subscription/invoice tables | Enabled; no policies | Broad grants | Ordinary client-row access default-denied | Not automatically a leak; direct-client workflows may be blocked | Retain intentional service-only design where appropriate |
+| Scanner idempotency/registry and V2 handset token/log tables | Enabled | Broad grants; service-role policy | Normal client row access restricted | Definer RPCs still require scrutiny | Preserve protections; narrow unnecessary grants |
+| `audit_logs` | Enabled | A/U/S SELECT, INSERT, TRUNCATE; UPDATE/DELETE revoked | Read policies scoped, but public insert check is `true` | Forged audit rows; TRUNCATE not covered by row triggers | Protect audit writer and maintenance privileges |
+| `audit_logs_archive` | Enabled | Authenticated SELECT policy has `USING true` | No company filter for that policy | Cross-tenant archive reads | Scope archive reads |
+| `audit_logs_unified`, `v_container_hierarchy`, `company_quota_snapshot` | Owner-context views; no `security_invoker` option | A/U/S SELECT | No tenant predicate in view definitions | Broad cross-tenant reads at database role level | Restrict access or redesign view security |
+| `subscription_quota_periods`, notification ledger, rate-limit table | Enabled | Client roles restricted; service access | Appropriate service-only foundation | Lower risk from supplied metadata | Retain and test |
+| Public sequences, including `sscc_serial_seq` | Not governed by table RLS | A/U/S USAGE, SELECT, UPDATE | None | Excessive sequence privileges | Restrict allocation/maintenance access |
+
+**Policy expressions that materially change the assessment:**
+
+| Policy | Command/role | Actual expression | Finding |
+|---|---|---|---|
+| `System can manage orders` on `razorpay_orders` | ALL / PUBLIC | `USING true`, `WITH CHECK true` | Not restricted to a system role |
+| OTP read/insert/update/delete policies | Respective commands / PUBLIC | `true` predicates/checks | RLS is enabled but these policies permit broad access |
+| `System can insert audit logs` | INSERT / PUBLIC | `WITH CHECK true` | Untrusted roles can submit audit rows subject to constraints |
+| Billing usage insert/update policies | INSERT/UPDATE / PUBLIC | `true` | “System” in the name does not enforce authorization |
+| Archive read policy | SELECT / authenticated | `USING true` | No company isolation |
+| `*_tenant_rw` packaging/unit policies | ALL / PUBLIC | `is_company_member(company_id)` | Safety depends on an unexported function body |
+
+RLS does not govern whole-table operations such as TRUNCATE. Likewise, UPDATE/DELETE row triggers do not establish TRUNCATE protection. This is a confirmed excessive-grant finding, **not a claim that Supabase exposes a direct HTTP TRUNCATE endpoint**. [PostgreSQL row-security documentation](https://www.postgresql.org/docs/17/ddl-rowsecurity.html)
+
+The three public views are owned by `postgres`, have no invoker-security option and contain no caller/company filter. Owner-context views can bypass the caller’s expected underlying RLS protections. [PostgreSQL view documentation](https://www.postgresql.org/docs/17/sql-createview.html)
+
+Default privileges also broadly grant new public tables, functions and sequences to client roles. Correcting existing objects alone would leave a recurrence risk.
+
+## D. Final issue register
+
+### P0 — Critical release blockers
+
+| ID | Finding | Evidence and affected functionality | Required correction |
+|---|---|---|---|
+| P0-01 | Unprotected administrative and financial/quota tables | Metadata sections 03/13; `lib/auth/admin.ts`, `getAdminRole()` trusts `admin_users` | Protect authorization sources and sensitive ledgers |
+| P0-02 | Permissive policies and owner-context views undermine isolation | Sections 11–13; orders, OTPs, audit insertion, archive reads and three public views | Review effective access, not policy names |
+| P0-03 | Privileged mutation RPCs broadly executable | Sections 08/09; payment, entitlement, admin and activation routines | Inspect bodies and restrict trusted execution |
+| P0-04 | Bulk GS1 serialization blocked | Valid `idx_labels_units_company_gtin_unique`; `app/api/unit/create/route.ts` and ERP unit route | Reconcile uniqueness before any volume generation |
+| P0-05 | Refund RPC absent | Section 08; `lib/entitlement/canonical.ts:122`; generation/import compensation paths | Restore tested, operation-linked compensation |
+| P0-06 | Service-role aggregation lacks tenant filters | `app/api/aggregation/carton-to-pallet/route.ts`, `POST()` | Validate tenant ownership for every parent and child |
+| P0-07 | Application generation/import accounting is unsafe | Reused keyless quota IDs; no complete execution claim; `insertUnitBatchWithFallback()` returns zero on bulk success | Correct operation identity, counts and retry handling |
+| P0-08 | Database state is not reproducibly managed | 25 recorded versus 134 local versions; missing baselines and mixed effects | Establish authoritative baseline and forward reconciliation |
+
+**Effect of the new evidence on ERP findings:** the route attempts a refund after incorrectly reporting zero inserted, but the live refund RPC is absent. Therefore, the earlier concern must **not** be described as a confirmed successful production refund. Confirmed problems are incorrect reporting, failed compensation and divergence risk.
+
+### P1 — High priority
+
+| ID | Finding | Exact impact/evidence |
+|---|---|---|
+| P1-01 | Webhook audit route is broken against this schema | `app/api/admin/audit/webhook-events/route.ts:32` selects missing `processing_status`, `retry_count`, `received_at`, `processed_at`, `error_message`, `correlation_id` |
+| P1-02 | Webhook processing body/schema compatibility unresolved | Latest local `process_razorpay_webhook_event` writes `payload_json` and processing columns absent live; live body may differ |
+| P1-03 | Box/carton SSCC uniqueness missing | Live unique-index inventory contains only their PKs |
+| P1-04 | Tenant referential integrity incomplete | Packaging lacks company FKs and same-company parent constraints; SKU master and allocations also have gaps |
+| P1-05 | Local plant activation defect remains unresolved live | Local `activate_plant_atomic()` accesses `is_frozen` absent from its selected record; live body omitted |
+| P1-06 | Legacy admin metadata fallback remains | `lib/auth/admin.ts`, `isAdmin()` accepts user metadata; separate from writable role-table problem |
+| P1-07 | Parallel serial identity rules conflict | Unit database, scanner registry and intended GS1 identity disagree |
+| P1-08 | Handset activation requires implementation reconciliation | Local SQL omits required fingerprint and uses conflict inference needing review; fallback is multi-step |
+| P1-09 | Trace/recall completeness unverified | Trace RPC body missing; separate text hierarchy has no relationship constraints; recall route logic still requires correction |
+| P1-10 | Legacy trial behavior survives newer architecture | Enabled `trigger_trial_activation` on `razorpay_orders`; live trial functions remain although trial tables are absent |
+| P1-11 | Bonus-quota routine dependencies unresolved | Two callable overloads exist; local target table is absent |
+| P1-12 | Quota eligibility/refund period semantics remain unverified | Live bodies absent; local freeze/blocked-state and refund-linkage concerns remain source findings |
+
+### P2 — Improvements
+
+- Duplicate uniqueness enforcement:
+  - `companies.user_id`
+  - `skus(company_id,sku_code)`
+  - `payment_intents.quote_id`
+  - overlapping invoice provider indexes
+  - overlapping quota-allocation indexes
+- `scan_logs_handset_id_fkey` is intentionally unvalidated; historical rows remain unchecked.
+- Redundant/overlapping RLS policies complicate review.
+- `admin_users.is_active` is absent, but `getAdminRole()` explicitly retries without it. **This is compatibility fallback overhead, not a confirmed broken admin lookup.**
+- Audit/invoice immutability needs DELETE/TRUNCATE and later-column review.
+- Usage-event double-emission remains a local reporting concern; the live aggregation trigger is absent, so do not claim that trigger is currently doubling counters.
+- Native Excel delivery and printer-specific output need explicit acceptance tests.
+
+### P3 — Optional items
+
+- Automated schema/signature manifests and drift checks.
+- CI checks for definer-function execution grants and migration dependencies.
+- Index consolidation after workload evidence.
+- Documented legacy-object ownership and retirement criteria.
+
+## E. Business feature classification
+
+No end-to-end production transaction was executed. Accordingly, **“Working” is not awarded merely because tables, routes or RPC signatures exist**. “Broken” below identifies a deterministic source/schema conflict; it does not assert that a production request was observed failing.
+
+### Existing SaaS operation
+
+| Feature | Classification | Basis |
+|---|---|---|
+| Authentication/login | **Unable to verify** | Auth infrastructure exists; deployed login not tested |
+| Administrative authorization | **Broken** | Writable role sources and unsafe metadata fallback |
+| Company setup | **Unable to verify** | Required table and free-subscription RPC exist; transaction not exercised |
+| SKU management | **Unable to verify** | Structures and owner policies exist; seat-role and CRUD behavior untested |
+| Bulk GS1 unit generation | **Broken** | One-company/GTIN unique index blocks multiple units |
+| PIC generation | **Unable to verify** | Broader serial uniqueness exists; generation/refund risks remain |
+| SSCC generation | **Unable to verify** | Allocator exists; permissions and box/carton uniqueness are unsafe |
+| Quota compensation | **Broken** | Refund RPC absent |
+| Billing/subscriptions | **Unable to verify** | Core structures exist, but security and webhook compatibility block certification |
+| Webhook audit listing | **Broken** | Missing selected columns |
+| Monthly reset | **Unable to verify** | Service-only RPC and local daily schedule exist; live body and scheduler execution unverified |
+| Scanner verification | **Unable to verify** | RPC/log structures match; deployed scanner and duplicate semantics untested |
+| Search/full trace | **Unable to verify** | Trace signature matches; body/traversal unknown |
+| Recall reporting | **Unable to verify** | Existing schema does not prove complete recall traversal |
+| Secure multi-tenant operation | **Broken** | Confirmed database permission/policy gaps and tenant-unscoped route |
+
+### Flavocast exporter service
+
+| Feature | Classification | Basis |
+|---|---|---|
+| Bulk serial generation | **Broken** | Live GTIN uniqueness restriction |
+| CSV delivery | **Unable to verify** | Implemented in `app/api/audit/code-generation/export/route.ts`; not exercised |
+| Native Excel workbook delivery | **Missing** in reviewed generation/export path | CSV with spreadsheet-oriented formatting is not a verified `.xlsx` workflow |
+| GS1 DataMatrix output | **Unable to verify** | Rendering/payload code exists; no decode/print-quality acceptance evidence |
+| Pre-printed label preparation | **Unable to verify** | PDF/PNG/ZPL/EPL implementations exist; production label workflow unvalidated |
+| Production reconciliation | **Broken** for reliable accounting | Missing refund RPC and generation/import accounting defects |
+
+**Readiness:** not ready for dependable production exporter fulfilment. Existing generation, export and label-rendering modules remain reusable after stabilization.
+
+### VV Labs manufacturing integration
+
+| Feature | Classification | Basis |
+|---|---|---|
+| External serial import | **Broken** for normal multi-unit GTIN imports | Live uniqueness conflict plus import counting defect |
+| CIJ/TIJ printer integration | **Missing** | File exporters do not establish a device adapter, acknowledgment or reject-control workflow |
+| Deployed scanner integration | **Unable to verify** | Backend exists; scanner application/hardware acceptance not supplied |
+| Logical packaging hierarchy | **Unable to verify** operationally | Tables/routes exist but tenant and identity integrity are inadequate |
+| Controlled physical scan aggregation | **Missing** as a complete manufacturing workflow | No verified scan-session, completeness, rejection and reconciliation lifecycle |
+| Offline line operation/cloud synchronization | **Missing** in reviewed architecture |
+| TrustTags integration | **Missing** in reviewed code and evidence |
+| EPCIS 1.2 exchange | **Missing** in reviewed code and evidence |
+
+### Universal exporter/manufacturer platform
+
+| Feature | Classification | Basis |
+|---|---|---|
+| Secure multi-company operation | **Broken** | Current isolation findings |
+| Multiple printer/scanner orchestration | **Missing** as a verified orchestration layer |
+| ERP ingestion foundation | **Broken** in affected unit-import path | Existing API is reusable after correction |
+| Country-specific regulatory adapters | **Missing** |
+| EPCIS 1.2 / 2.0 event exchange | **Missing** |
+| End-to-end supply-chain traceability | **Missing** as a complete lifecycle | Existing packaging trace is not custody transfer, shipping/receiving, returns and regulatory exchange |
+
+No Kenya PPB, TrustTags or EPCIS compliance is established.
+
+## F. Safe remediation plan
+
+These are proposed packages only. Nothing has been implemented.
+
+| Order | Package/work | Dependencies and required tests | Rollback considerations |
+|---|---|---|---|
+| 1 | Complete read-only definition capture | Obtain live critical function bodies, enum labels, tenant helper and API exposure settings | No mutations |
+| 2 | Establish authoritative schema baseline | Reconcile ledger, live-only objects and exact signatures; reproduce in isolated staging | Preserve historical migration files and live definitions |
+| 3 | Security package: roles, tables, views, functions, sequences and default privileges | Inventory actual callers; test anonymous, owner, unrelated tenant, seat roles and service role | Preserve reviewed definitions; do not automatically restore insecure grants |
+| 4 | Application authorization corrections | Remove unsafe metadata authorization; scope every service-role aggregation query | Keep legitimate role behavior and API responses compatible |
+| 5 | Serialization integrity package | Confirm intended GS1/PIC identity; separately inspect duplicates; test multiple serials per GTIN and same serial across GTINs | Preserve serials and existing data; no destructive cleanup |
+| 6 | Refund and operation-accounting package | Implement operation-linked compensation and stable idempotency; fix bulk success count; test retries, partial insertion and concurrent requests | Maintain operation history; reconcile in-flight operations rather than resetting balances |
+| 7 | Billing/webhook compatibility package | Align actual webhook table and routines; test capture replay, renewal, finalization, invoice transitions and failed payments | Preserve financial history and existing commercial rules |
+| 8 | Plant/seat/handset corrections | Verify live bodies, actor checks, fingerprint requirements, reinvitation and atomic capacity limits | Retain compatibility wrappers until callers migrate |
+| 9 | Packaging/SSCC integrity package | Validate duplicates and cross-company relationships; test complete/partial aggregation and reparenting | Add constraints in stages; preserve relationship history |
+| 10 | Trace/recall contract package | Choose authoritative hierarchy; test forward/backward traversal and complete recall scope | Compare old/new output before switching |
+| 11 | Reset and reconciliation acceptance | Test free/paid periods, expiry boundaries, top-ups, refunds, scheduler retries and notification deduplication | Do not reset quotas or alter plan limits as a repair shortcut |
+| 12 | Legacy review and operational hardening | Establish dependencies before retiring trial helpers, overloads, old token paths or duplicate indexes | Defer destructive cleanup; retain definitions and provenance |
+
+**Retain and extend:** tenant/product/unit/packaging identifiers, generation batches, ERP sessions, scanner deduplication, subscription templates/versions, period snapshots, payment/invoice history and audit records.
+
+**Do not use:** blanket migration replay, database reset, migration repair to conceal drift, bulk quota reset, or automatic recreation/deletion of every mismatched object.
+
+## G. Phase 0 completion decision
+
+**3. Phase 0 is blocked by critical database issues.**
+
+The remaining function-body verification does not negate the confirmed blockers: sensitive-table permissions, permissive policies/views, restrictive GTIN uniqueness, missing refund RPC and application tenant-isolation defects.
+
+## H. Recommended next step
+
+**Collect a redacted, read-only export of the critical live function definitions—including `is_company_member`, entitlement/payment routines, activation routines and traceability functions—plus enum labels and exposed-schema configuration, so the security and compatibility correction package can be specified precisely without changing production.**

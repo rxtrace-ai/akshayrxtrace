@@ -1,6 +1,13 @@
 # Phase 0 implementation handoff
 
-Latest continuation and validation results: [FOLLOWUP.md](FOLLOWUP.md). The original implementation record below is retained for provenance.
+Latest implementation, verification and release decision: [FINAL_STATUS.md](FINAL_STATUS.md). The original implementation record below is historical and retained for provenance; its earlier missing-file statements and test counts are superseded by the final status and [FOLLOWUP.md](FOLLOWUP.md).
+
+## Final continuation evidence (2026-12-26)
+
+- Five additional forward-only migrations complete the Phase 0 chain: verified function security, operation-linked refunds, webhook/cycle compatibility, remaining definer security and a tenant-guarded entitlement snapshot RPC. No migration was applied to Supabase; the available database endpoint failed certificate verification and no staging target was identified.
+- Webhook audit compatibility, retry behavior, subscription activation without checkout, invoice replay, cycle initialization, handset activation and cross-company entitlement denial pass in a local in-memory PGlite fixture generated from the supplied catalog snapshot. The fixture is not a live-equivalent database.
+- Latest complete repository run: **51 test files, 210 tests passed** after updating the replay test to verify capture/finalization retry. TypeScript check passed. `git diff --check` passed.
+- The detailed staging limitation and remaining release blockers are in [FINAL_STATUS.md](FINAL_STATUS.md). Local checks do not establish a clean production deployment or regulatory compliance.
 
 Branch: `phase0/security-integrity`. Baseline commit: `6e8d3096c460e302a04b894434fa8591cc6cbe17`. Evidence: supplied Supabase catalog snapshot captured 2026-12-25 14:25 UTC and repository callers/migrations. No production migration, data, configuration or permission changes were executed.
 

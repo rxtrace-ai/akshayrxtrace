@@ -1,3 +1,5 @@
+import { deleteConfirmedRows, requireRefund } from '@/lib/codeGeneration/compensation';
+import { confirmedRejection } from '@/lib/erp/unitInsert';
 import { generationOperation } from '@/lib/codeGeneration/operation';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
@@ -6,7 +8,7 @@ import { generateCanonicalGS1 } from '@/lib/gs1Canonical';
 import { resolveCodeMode } from '@/lib/codeMode';
 import { buildPicUnitPayload } from '@/lib/picPayload';
 import { resolveCompanyIdFromRequest } from '@/lib/company/resolve';
-import { enforceEntitlement, refundEntitlement } from '@/lib/entitlement/enforce';
+import { enforceEntitlement } from '@/lib/entitlement/enforce';
 import { UsageType } from '@/lib/entitlement/usageTypes';
 import { generateUnitSerial } from '@/lib/serial/unitSerial';
 import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } from '@/lib/user/idempotency';
@@ -77,7 +79,7 @@ function successResponse(payload: Record<string, unknown>) {
 }
 
 function isUniqueViolation(error: any) {
-  return error?.code === '23505' || String(error?.message || '').toLowerCase().includes('unique');
+  return error?.code === '23505';
 }
 
 async function maybeStoreSuccessfulReplay(params: {
@@ -366,15 +368,23 @@ async function generate(req: Request) {
     };
 
     const insertedUnitIds: string[] = [];
-    let consumedQuantity = 0;
+    const consumed: Array<{ requestId: string; quantity: number }> = [];
+    const rollbackGeneration = async () => {
+      await deleteConfirmedRows(supabase, 'labels_units', authCompanyId, insertedUnitIds);
+      for (const debit of consumed) {
+        await requireRefund({ companyId: authCompanyId, usageType: UsageType.UNIT_LABEL,
+          quantity: debit.quantity, consumptionRequestId: debit.requestId });
+      }
+    };
 
     for (let i = 0; i < rows.length; i += DB_INSERT_BATCH_SIZE) {
       const batch = rows.slice(i, i + DB_INSERT_BATCH_SIZE);
+      const consumptionRequestId = `${IDEMPOTENCY_ENDPOINT}:${idempotency.kind === 'ok' ? idempotency.key : 'gen'}:batch:${i / DB_INSERT_BATCH_SIZE}`;
       const decision = await enforceEntitlement({
         companyId: authCompanyId,
         usageType: UsageType.UNIT_LABEL,
         quantity: batch.length,
-        requestId: `${IDEMPOTENCY_ENDPOINT}:${idempotency.kind === 'ok' ? idempotency.key : 'gen'}:batch:${i / DB_INSERT_BATCH_SIZE}`,
+        requestId: consumptionRequestId,
         metadata: {
           source: 'unit_create',
           unit_sku_master_id: unit_sku_master_id.trim(),
@@ -383,7 +393,7 @@ async function generate(req: Request) {
       });
 
       if (!decision.allow) {
-          await updateCodeGenerationBatch({
+        await updateCodeGenerationBatch({
           batchId: batchLogId,
           status: 'FAILED',
           generatedQty: 0,
@@ -393,16 +403,7 @@ async function generate(req: Request) {
             reason_code: String(decision.reason_code || 'QUOTA_EXCEEDED'),
           },
         });
-        if (insertedUnitIds.length > 0) {
-          await supabase.from('labels_units').delete().in('id', insertedUnitIds);
-        }
-        if (consumedQuantity > 0) {
-          await refundEntitlement({
-            companyId: authCompanyId,
-            usageType: UsageType.UNIT_LABEL,
-            quantity: consumedQuantity,
-          });
-        }
+        await rollbackGeneration();
         const isQuotaError = String(decision.reason_code || '').toUpperCase().includes('QUOTA_EXCEEDED');
         const response = errorResponse(
           String(decision.reason_code || 'QUOTA_EXCEEDED'),
@@ -411,7 +412,7 @@ async function generate(req: Request) {
         );
         return NextResponse.json(response.payload, { status: response.status });
       }
-      consumedQuantity += batch.length;
+      consumed.push({ requestId: consumptionRequestId, quantity: batch.length });
 
       let inserted = false;
       let attempts = 0;
@@ -419,11 +420,15 @@ async function generate(req: Request) {
       while (!inserted) {
         const { data, error } = await supabase.from('labels_units').insert(batch).select('id');
         if (!error) {
+          if (!Array.isArray(data) || data.length !== batch.length || data.some(row => !row.id)) {
+            throw new Error('INSERT_OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED');
+          }
           insertedUnitIds.push(...(((data as Array<{ id: string }>) || []).map((row) => row.id)));
           inserted = true;
           continue;
         }
 
+        if (!confirmedRejection(error.code)) throw new Error('INSERT_OUTCOME_UNKNOWN_RECONCILIATION_REQUIRED');
         if (!isUniqueViolation(error)) {
           await updateCodeGenerationBatch({
             batchId: batchLogId,
@@ -435,16 +440,7 @@ async function generate(req: Request) {
               error: String(error?.message || error),
             },
           });
-          if (insertedUnitIds.length > 0) {
-            await supabase.from('labels_units').delete().in('id', insertedUnitIds);
-          }
-          if (consumedQuantity > 0) {
-            await refundEntitlement({
-              companyId: authCompanyId,
-              usageType: UsageType.UNIT_LABEL,
-              quantity: consumedQuantity,
-            });
-          }
+          await rollbackGeneration();
           throw error;
         }
 
@@ -460,16 +456,7 @@ async function generate(req: Request) {
               error: 'Duplicate serial detected after retries',
             },
           });
-          if (insertedUnitIds.length > 0) {
-            await supabase.from('labels_units').delete().in('id', insertedUnitIds);
-          }
-          if (consumedQuantity > 0) {
-            await refundEntitlement({
-              companyId: authCompanyId,
-              usageType: UsageType.UNIT_LABEL,
-              quantity: consumedQuantity,
-            });
-          }
+          await rollbackGeneration();
           const response = errorResponse('CONFLICT', 'Duplicate serial detected after retries. Please try again.', 409);
           return NextResponse.json(response.payload, { status: response.status });
         }

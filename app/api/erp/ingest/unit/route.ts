@@ -410,6 +410,7 @@ export async function POST(req: Request) {
             companyId,
             usageType: UsageType.UNIT_LABEL,
             quantity: refundQty,
+            consumptionRequestId: `erp:unit_ingest:${sessionId}:batch:${i / BATCH_SIZE}`,
           });
           if (!refund.ok) fatalError = 'QUOTA_RECONCILIATION_REQUIRED';
         }

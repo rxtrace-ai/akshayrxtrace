@@ -2,8 +2,9 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 // Only explicit PostgreSQL rejection codes establish that an INSERT rolled back.
 // A transport error/timeout can arrive after commit and must not trigger a refund.
-function confirmedRejection(code?: string) {
-  return typeof code === 'string' && /^(22|23|40|42)[A-Z0-9]{3}$/.test(code);
+export function confirmedRejection(code?: string) {
+  // 40003 is statement_completion_unknown, despite belonging to class 40.
+  return typeof code === 'string' && code !== '40003' && /^(22|23|40|42)[A-Z0-9]{3}$/.test(code);
 }
 
 export async function insertUnitBatchWithFallback<T extends object>(params: {

@@ -155,10 +155,11 @@ export async function refundEntitlement(params: {
   companyId: string;
   usageType: UsageType;
   quantity: number;
+  consumptionRequestId: string;
 }): Promise<{ ok: boolean; error?: string }> {
-  const { companyId, usageType, quantity } = params;
+  const { companyId, usageType, quantity, consumptionRequestId } = params;
 
-  if (!companyId || !Number.isFinite(quantity) || quantity <= 0) {
+  if (!companyId || !consumptionRequestId?.trim() || !Number.isSafeInteger(quantity) || quantity <= 0) {
     return { ok: false, error: "invalid_refund_input" };
   }
   if (!Object.values(UsageType).includes(usageType)) {
@@ -169,14 +170,15 @@ export async function refundEntitlement(params: {
   }
 
   try {
-    await refundCanonicalEntitlement({
+    const refund = await refundCanonicalEntitlement({
       companyId,
       metric: usageTypeToMetric[usageType],
       quantity,
-      requestId: randomUUID(),
+      requestId: `${consumptionRequestId}:refund`,
+      consumptionRequestId,
       supabase: getSupabaseAdmin(),
     });
-    return { ok: true };
+    return refund.ok ? { ok: true } : { ok: false, error: "REFUND_REJECTED" };
   } catch (error: any) {
     return { ok: false, error: error?.message || String(error) };
   }
@@ -194,7 +196,8 @@ export async function consumeEntitlementBatch(params: {
   const consumed: EntitlementBatchItem[] = [];
   const decisions: EntitlementDecision[] = [];
 
-  for (const item of params.items) {
+  for (const input of params.items) {
+    const item = { ...input, requestId: input.requestId?.trim() || randomUUID() };
     if (!Number.isFinite(item.quantity) || item.quantity <= 0) continue;
 
     const decision = await enforceEntitlement({
@@ -208,11 +211,13 @@ export async function consumeEntitlementBatch(params: {
 
     if (!decision.allow) {
       for (const prior of consumed.reverse()) {
-        await refundEntitlement({
+        const refund = await refundEntitlement({
           companyId: params.companyId,
           usageType: prior.usageType,
           quantity: prior.quantity,
+          consumptionRequestId: prior.requestId!,
         });
+        if (!refund.ok) return { ok: false, error: "QUOTA_RECONCILIATION_REQUIRED", consumed, decisions };
       }
       return {
         ok: false,
@@ -238,10 +243,12 @@ export async function refundEntitlementBatch(params: {
 }): Promise<void> {
   for (const item of params.items) {
     if (!Number.isFinite(item.quantity) || item.quantity <= 0) continue;
-    await refundEntitlement({
+    const refund = await refundEntitlement({
       companyId: params.companyId,
       usageType: item.usageType,
       quantity: item.quantity,
+      consumptionRequestId: item.requestId || "",
     });
+    if (!refund.ok) throw new Error("QUOTA_RECONCILIATION_REQUIRED");
   }
 }

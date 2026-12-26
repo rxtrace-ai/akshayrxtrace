@@ -25,6 +25,10 @@ describe('ERP insertion accounting', () => {
     const f=fixture([{error:{message:'fetch failed'}}]);
     expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:0,canRefund:false});
   });
+  it('does not authorize refunds for SQL statement completion unknown', async () => {
+    const f=fixture([{error:{code:'40003',message:'statement completion unknown'}}]);
+    expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:0,canRefund:false});
+  });
   it('does not treat a missing result as proof that nothing committed', async () => {
     const f=fixture([{data:null,error:null}]);
     expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({canRefund:false,fatalError:'INSERT_OUTCOME_UNKNOWN'});
