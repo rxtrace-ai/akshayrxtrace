@@ -1,0 +1,70 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+
+type Pallet = { id: string; sscc: string; complete: boolean; counts: { cartons: number; boxes: number; units: number } };
+type Shipment = { id: string; shipment_number: string; destination_name: string; status: string; request_id: string; shipment_pallets?: Array<{ pallets?: { sscc?: string } }> };
+
+export default function ShipmentsPage() {
+  const [pallets, setPallets] = useState<Pallet[]>([]);
+  const [shipments, setShipments] = useState<Shipment[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [shipmentNumber, setShipmentNumber] = useState('');
+  const [destination, setDestination] = useState('');
+  const [destinationGln, setDestinationGln] = useState('');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function refresh() {
+    const [shipmentsResponse, palletsResponse] = await Promise.all([fetch('/api/shipments', { cache: 'no-store' }), fetch('/api/shipments/pallets', { cache: 'no-store' })]);
+    const [shipmentsData, palletsData] = await Promise.all([shipmentsResponse.json(), palletsResponse.json()]);
+    if (!shipmentsResponse.ok || !palletsResponse.ok) throw new Error('Could not load shipment or pallet records.');
+    setShipments(shipmentsData.data.items || []);
+    setPallets(palletsData.data.items || []);
+  }
+  useEffect(() => { refresh().catch((error) => setMessage(error.message)); }, []);
+
+  function togglePallet(id: string) { setSelected((old) => old.includes(id) ? old.filter((value) => value !== id) : [...old, id]); }
+  async function createShipment(event: React.FormEvent) {
+    event.preventDefault(); setBusy(true); setMessage('');
+    try {
+      const requestId = crypto.randomUUID();
+      const response = await fetch('/api/shipments', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': requestId }, body: JSON.stringify({ request_id: requestId, shipment_number: shipmentNumber, destination_name: destination, destination_gln: destinationGln || null, pallet_ids: selected }) });
+      const out = await response.json();
+      if (!response.ok) throw new Error(out.errors?.[0] || 'Shipment creation failed.');
+      setMessage(`Shipment ${out.data.shipment_number} created with ${out.data.counts.units} units.`);
+      setShipmentNumber(''); setDestination(''); setDestinationGln(''); setSelected([]); await refresh();
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Shipment creation failed.'); }
+    finally { setBusy(false); }
+  }
+  async function transition(shipment: Shipment, action: 'dispatch' | 'receive') {
+    setBusy(true); setMessage('');
+    try {
+      const requestId = crypto.randomUUID();
+      const response = await fetch(`/api/shipments/${shipment.id}/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': requestId }, body: JSON.stringify({ request_id: requestId }) });
+      const out = await response.json();
+      if (!response.ok) throw new Error(out.errors?.[0] || `Shipment ${action} failed.`);
+      setMessage(`Shipment ${shipment.shipment_number}: ${out.status}.`); await refresh();
+    } catch (error) { setMessage(error instanceof Error ? error.message : `Shipment ${action} failed.`); }
+    finally { setBusy(false); }
+  }
+
+  return <main className="mx-auto max-w-6xl space-y-6">
+    <div><h1 className="text-3xl font-semibold">Shipment Tracking</h1><p className="mt-1 text-sm text-gray-600">Create a shipment from complete, company-owned pallet hierarchies and record dispatch and receipt events.</p></div>
+    {message && <Alert><AlertDescription>{message}</AlertDescription></Alert>}
+    <Alert className="border-amber-200 bg-amber-50"><AlertDescription>TrustTags and regulatory endpoints remain disconnected pending provider API approval. Shipment history and EPCIS exports are generated from RxTrace records.</AlertDescription></Alert>
+    <Card><CardHeader><CardTitle>Create shipment</CardTitle><CardDescription>Only unassigned pallets with unit → box → carton → pallet contents can be selected.</CardDescription></CardHeader><CardContent>
+      <form onSubmit={(event) => void createShipment(event)} className="space-y-4">
+        <div className="grid gap-4 md:grid-cols-3"><div><Label htmlFor="shipment-number">Shipment number</Label><Input id="shipment-number" required value={shipmentNumber} onChange={(event) => setShipmentNumber(event.target.value)} /></div><div><Label htmlFor="destination">Destination</Label><Input id="destination" required value={destination} onChange={(event) => setDestination(event.target.value)} /></div><div><Label htmlFor="destination-gln">Destination GLN (optional)</Label><Input id="destination-gln" value={destinationGln} onChange={(event) => setDestinationGln(event.target.value)} /></div></div>
+        <div className="space-y-2"><Label>Pallets</Label>{pallets.length ? pallets.map((pallet) => <label key={pallet.id} className={`flex cursor-pointer items-center gap-3 rounded-md border p-3 text-sm ${pallet.complete ? '' : 'opacity-50'}`}><input type="checkbox" disabled={!pallet.complete} checked={selected.includes(pallet.id)} onChange={() => togglePallet(pallet.id)} /><span className="font-mono">{pallet.sscc}</span><span>{pallet.counts.cartons} cartons · {pallet.counts.boxes} boxes · {pallet.counts.units} units</span>{!pallet.complete && <span className="text-amber-700">Incomplete hierarchy</span>}</label>) : <p className="text-sm text-gray-500">No unassigned pallets available.</p>}</div>
+        <Button type="submit" disabled={busy || !selected.length}>{busy ? 'Working…' : 'Create shipment'}</Button>
+      </form>
+    </CardContent></Card>
+    <Card><CardHeader><CardTitle>Shipment history</CardTitle></CardHeader><CardContent className="space-y-3">{shipments.map((shipment) => <div key={shipment.id} className="flex flex-wrap items-center justify-between gap-3 rounded-md border p-3"><div><div className="font-medium">{shipment.shipment_number} · {shipment.destination_name}</div><div className="text-xs text-gray-500">{shipment.status} · Request {shipment.request_id}</div></div><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={busy || shipment.status !== 'draft'} onClick={() => void transition(shipment, 'dispatch')}>Record dispatch</Button><Button size="sm" variant="outline" disabled={busy || shipment.status !== 'dispatched'} onClick={() => void transition(shipment, 'receive')}>Confirm receipt</Button><Button size="sm" variant="outline" asChild><a href={`/api/epcis/export?format=json&shipment_id=${encodeURIComponent(shipment.id)}`} download>Download EPCIS</a></Button><Button size="sm" variant="outline" asChild><a href={`/api/epcis/export?format=csv&shipment_id=${encodeURIComponent(shipment.id)}`} download>Reconciliation CSV</a></Button></div></div>)}{!shipments.length && <p className="text-sm text-gray-500">No shipments recorded yet.</p>}</CardContent></Card>
+  </main>;
+}

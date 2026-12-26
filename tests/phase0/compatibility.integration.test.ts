@@ -36,7 +36,7 @@ beforeAll(async()=>{
  GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon,authenticated,service_role;
  GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon,authenticated,service_role;
  CREATE TRIGGER billing_invoice_immutable BEFORE UPDATE ON billing_invoices FOR EACH ROW EXECUTE FUNCTION enforce_billing_invoice_immutable();`);
- for(const f of readdirSync('supabase/migrations').filter(f=>/^202612(25|26).*phase0.*\.sql$/.test(f)||/^20261227010000_phase1_manufacturing_and_regulatory\.sql$/.test(f)).sort()){
+ for(const f of readdirSync('supabase/migrations').filter(f=>/^202612(25|26).*phase0.*\.sql$/.test(f)||/^20261227010000_phase1_manufacturing_and_regulatory\.sql$/.test(f)||/^20261229010000_phase2_shipments_trace_events\.sql$/.test(f)).sort()){
    try{await db.exec(read('supabase/migrations/'+f))}catch(e:any){throw new Error(f+': '+e.message)}
  }
 },30000);
@@ -60,6 +60,9 @@ it('applies all forward migrations against catalog-derived tables, constraints, 
  expect(r.rows).toEqual([]);
  const phase1=await db.query<any>(`SELECT tablename,rowsecurity FROM pg_tables WHERE schemaname='public' AND tablename IN ('company_compliance_profiles','regulatory_integrations','regulatory_transactions','aggregation_sessions','aggregation_scan_events','print_manifests','label_dispositions') ORDER BY tablename`);
  expect(phase1.rows).toHaveLength(7);expect(phase1.rows.every((row:any)=>row.rowsecurity)).toBe(true);
+ const phase2=await db.query<any>(`SELECT tablename,rowsecurity FROM pg_tables WHERE schemaname='public' AND tablename IN ('shipments','shipment_pallets','traceability_events') ORDER BY tablename`);
+ expect(phase2.rows).toHaveLength(3);expect(phase2.rows.every((row:any)=>row.rowsecurity)).toBe(true);
+ expect((await db.query<any>(`SELECT has_function_privilege('anon','transition_shipment_with_event(uuid,uuid,text,text,jsonb,uuid,timestamptz)','EXECUTE') AS anon,has_function_privilege('authenticated','transition_shipment_with_event(uuid,uuid,text,text,jsonb,uuid,timestamptz)','EXECUTE') AS authenticated,has_function_privilege('service_role','transition_shipment_with_event(uuid,uuid,text,text,jsonb,uuid,timestamptz)','EXECUTE') AS service`)).rows[0]).toEqual({anon:false,authenticated:false,service:true});
 });
 it('keeps Phase 1 tenant records inaccessible to direct client roles and available to server callers',async()=>{
  expect((await db.query<any>(`SELECT has_table_privilege('authenticated','regulatory_integrations','SELECT') AS client,has_table_privilege('service_role','regulatory_integrations','SELECT') AS server`)).rows[0]).toEqual({client:false,server:true});
