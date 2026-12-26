@@ -76,10 +76,25 @@ beforeAll(async () => {
   `);
   await db.exec(migration('20261225020000_phase0_serial_and_packaging_integrity.sql'));
   await db.exec(migration('20261225030000_phase0_generation_operations.sql'));
+  await db.exec(migration('20261228010000_generation_operation_recovery_lease.sql'));
 }, 30000);
 afterAll(async () => { await db?.close(); });
 
 describe('generation operation SQL contract', () => {
+  it('atomically claims one stale lease and permits a side-effect-free failed retry', async () => {
+    await asRole('service_role', async () => {
+      await db.query(`INSERT INTO generation_operations(company_id,actor_id,endpoint,request_id,request_hash)
+        VALUES ($1,$1,'unit_create','stale-retry','hash')`, [owner]);
+      const first = await db.query(`UPDATE generation_operations SET lease_at=now()
+        WHERE company_id=$1 AND request_id='stale-retry' AND state='processing' AND lease_at IS NULL RETURNING id`, [owner]);
+      const second = await db.query(`UPDATE generation_operations SET lease_at=now()
+        WHERE company_id=$1 AND request_id='stale-retry' AND state='processing' AND lease_at IS NULL RETURNING id`, [owner]);
+      expect(first.rows).toHaveLength(1);
+      expect(second.rows).toHaveLength(0);
+      await db.query(`UPDATE generation_operations SET state='failed' WHERE company_id=$1 AND request_id='stale-retry'`, [owner]);
+      expect((await db.query(`SELECT state FROM generation_operations WHERE company_id=$1 AND request_id='stale-retry'`, [owner])).rows).toEqual([{ state: 'failed' }]);
+    });
+  });
   it('denies clients and enforces one company request claim across endpoints', async () => {
     for (const role of ['anon','authenticated']) await asRole(role, async () => {
       await expect(db.query('SELECT * FROM generation_operations')).rejects.toThrow(/permission denied/);

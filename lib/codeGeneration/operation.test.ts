@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ db: { from: vi.fn() }, user: 'user-a', company: 'company-a' }));
+const mocks = vi.hoisted(() => ({ db: { from: vi.fn() }, user: 'user-a', company: 'company-a', reconcile: vi.fn() }));
 vi.mock('@/lib/supabase/admin', () => ({ getSupabaseAdmin: () => mocks.db }));
+vi.mock('@/lib/codeGeneration/reconcile', () => ({ reconcileUnitAttempt: mocks.reconcile }));
 vi.mock('@/lib/supabase/server', () => ({ supabaseServer: async () => ({ auth: { getUser: async () => ({ data: { user: { id: mocks.user } }, error: null }) } }) }));
 vi.mock('@/lib/company/resolve', () => ({ resolveCompanyIdFromRequest: async () => mocks.company }));
 import { generationOperation } from './operation';
@@ -9,13 +10,14 @@ let rows: Map<string, any>;
 let failSave: boolean;
 beforeEach(() => {
   rows = new Map(); failSave = false; mocks.user = 'user-a'; mocks.company = 'company-a';
+  mocks.reconcile.mockReset().mockResolvedValue({ kind: 'retry' });
   mocks.db.from.mockImplementation(() => {
     let action = 'read'; let payload: any; const filters: Record<string, any> = {};
     const finish = async () => {
       if (action === 'insert') {
         const key = `${payload.company_id}:${payload.request_id}`;
         if (rows.has(key)) return { data: null, error: { code: '23505' } };
-        const row = { ...payload, id: key, state: 'processing' }; rows.set(key, row);
+        const row = { ...payload, id: key, state: 'processing', created_at: new Date().toISOString() }; rows.set(key, row);
         return { data: row, error: null };
       }
       const row = [...rows.values()].find(r => Object.entries(filters).every(([k,v]) => r[k] === v));
@@ -29,6 +31,7 @@ beforeEach(() => {
       insert: (p: any) => { action = 'insert'; payload = p; return q; },
       update: (p: any) => { action = 'update'; payload = p; return q; },
       select: () => q, eq: (k: string, v: any) => { filters[k] = v; return q; },
+      is: (k: string, v: any) => { filters[k] = v; return q; },
       single: finish, maybeSingle: finish,
     };
     return q;
@@ -84,6 +87,7 @@ describe('generation operation claims', () => {
     mocks.company = 'company-b'; expect((await post(request())).status).toBe(200);
   });
   it('never re-executes after a timeout or an unrecorded result', async () => {
+    mocks.reconcile.mockResolvedValue({ kind: 'uncertain' });
     const generate = vi.fn(async () => { throw new Error('timeout after insert'); });
     const post = generationOperation('unit_create', generate);
     expect((await post(request())).status).toBe(503);
@@ -97,14 +101,88 @@ describe('generation operation claims', () => {
     expect((await next(request('request-2'))).status).toBe(409);
     expect(success).toHaveBeenCalledTimes(1);
   });
-  it('replays failed and partial insertion responses without new quota consumption', async () => {
-    const generate = vi.fn(async () => Response.json({ imported: 1, error: 'partial insertion' }, { status: 500 }));
+  it('retries a confirmed side-effect-free failure with the same ID', async () => {
+    const generate = vi.fn().mockResolvedValueOnce(Response.json({ success: false }, { status: 500 }))
+      .mockResolvedValueOnce(Response.json({ success: true, items: [{ serial: 'one' }] }));
     const post = generationOperation('unit_create', generate);
-    await post(request());
+    expect((await post(request())).status).toBe(500);
     const replay = await post(request());
-    expect(replay.status).toBe(500);
-    expect(await replay.json()).toEqual({ imported: 1, error: 'partial insertion', request_id: 'request-1' });
+    expect(replay.status).toBe(200);
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect((await post(request())).status).toBe(200);
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+  it('returns the committed label result when the generator reports a late server error', async () => {
+    mocks.reconcile.mockResolvedValue({ kind: 'complete', status: 200, payload: { success: true, items: [{ serial: 'committed' }] } });
+    const generate = vi.fn(async () => Response.json({ success: false }, { status: 500 }));
+    const post = generationOperation('unit_create', generate);
+    const first = await post(request());
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ success: true, items: [{ serial: 'committed' }], request_id: 'request-1' });
+    expect((await post(request())).status).toBe(200);
     expect(generate).toHaveBeenCalledTimes(1);
+  });
+  it('recovers the exact stale processing request after verifying no side effects', async () => {
+    const key = '875d16c6-87d6-4c70-960f-ef5e1fdc694d';
+    rows.set(`company-a:${key}`, {
+      id: '5e2bd19e-74eb-4059-9d60-37e09aaf8ebd', company_id: 'company-a', actor_id: 'user-a',
+      endpoint: 'unit_create', request_id: key, request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2 }),
+      state: 'processing', created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
+      response_status: null, response_json: null,
+    });
+    const generate = vi.fn(async () => Response.json({ success: true, items: [{ serial: 'one' }] }));
+    const post = generationOperation('unit_create', generate);
+    const first = await post(request(key));
+    expect(first.status).toBe(200);
+    expect((await first.json()).request_id).toBe(key);
+    expect(mocks.reconcile).toHaveBeenCalledTimes(1);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect((await post(request(key))).status).toBe(200);
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+  it('lets only one simultaneous stale retry pass the timestamp compare-and-set', async () => {
+    const key = 'request-1';
+    rows.set('company-a:request-1', {
+      id: 'old', company_id: 'company-a', actor_id: 'user-a', endpoint: 'unit_create', request_id: key,
+      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2 }),
+      state: 'processing', created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
+    });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const generate = vi.fn(async () => { await gate; return Response.json({ success: true, items: [{ serial: 'one' }] }); });
+    const post = generationOperation('unit_create', generate);
+    const first = post(request());
+    await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(1));
+    expect((await post(request())).status).toBe(409);
+    release();
+    expect((await first).status).toBe(200);
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+  it('replays a reconciled completed result without generating or consuming again', async () => {
+    const generate = vi.fn();
+    const post = generationOperation('unit_create', generate);
+    rows.set('company-a:request-1', {
+      id: 'old', company_id: 'company-a', actor_id: 'user-a', endpoint: 'unit_create', request_id: 'request-1',
+      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2 }), state: 'processing',
+      created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
+    });
+    mocks.reconcile.mockResolvedValueOnce({ kind: 'complete', status: 200, payload: { success: true, items: [{ serial: 'old' }] } });
+    expect((await post(request())).status).toBe(200);
+    expect(generate).not.toHaveBeenCalled();
+    expect((await post(request())).status).toBe(200);
+    expect(generate).not.toHaveBeenCalled();
+  });
+  it('keeps uncertain label or quota outcomes blocked', async () => {
+    const generate = vi.fn();
+    const post = generationOperation('unit_create', generate);
+    rows.set('company-a:request-1', {
+      id: 'old', company_id: 'company-a', actor_id: 'user-a', endpoint: 'unit_create', request_id: 'request-1',
+      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2 }), state: 'processing',
+      created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
+    });
+    mocks.reconcile.mockResolvedValue({ kind: 'uncertain' });
+    expect((await post(request())).status).toBe(503);
+    expect(generate).not.toHaveBeenCalled();
   });
   it('rejects a payload request ID that differs from the header', async () => {
     const generate = vi.fn();

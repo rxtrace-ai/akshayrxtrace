@@ -3,8 +3,10 @@ import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { supabaseServer } from '@/lib/supabase/server';
 import { resolveCompanyIdFromRequest } from '@/lib/company/resolve';
 import { hashRequestBody } from '@/lib/user/idempotency';
+import { reconcileUnitAttempt } from '@/lib/codeGeneration/reconcile';
 
 type Endpoint = 'unit_create' | 'sscc_generate';
+const STALE_CLAIM_MS = 20 * 60 * 1000;
 const reply = (code: string, message: string, status: number, requestId: string | null) =>
   NextResponse.json({ success: false, request_id: requestId, error: { code, message, request_id: requestId } }, { status });
 
@@ -15,7 +17,7 @@ function withRequestId(payload: unknown, requestId: string) {
 }
 
 // The INSERT's unique constraint, not a preflight SELECT, arbitrates ownership.
-// Never release a claim on timeout or error: the underlying write may have committed.
+// A stale claim is reused only after checking all request-linked side effects.
 export function generationOperation(endpoint: Endpoint, generate: (req: Request) => Promise<Response>) {
   return async function POST(req: Request): Promise<Response> {
     const key = (req.headers.get('idempotency-key') || req.headers.get('x-idempotency-key') || '').trim();
@@ -33,14 +35,17 @@ export function generationOperation(endpoint: Endpoint, generate: (req: Request)
       }
       const hash = hashRequestBody(body);
       const db = getSupabaseAdmin();
+      const quantity = Number((body as { quantity?: unknown } | null)?.quantity);
+      const claimedAt = new Date().toISOString();
       const claim = await db.from('generation_operations').insert({
         company_id: companyId, actor_id: user.id, endpoint,
-        request_id: key, request_hash: hash,
+        request_id: key, request_hash: hash, lease_at: claimedAt,
       }).select('id').single();
+      let operationId = claim.data?.id as string | undefined;
       if (claim.error) {
         if (claim.error.code !== '23505') return reply('OPERATION_UNAVAILABLE', 'Unable to claim request; retry with the same request ID', 503, key);
         const existing = await db.from('generation_operations')
-          .select('actor_id, endpoint, request_hash, state, response_status, response_json')
+          .select('id, actor_id, endpoint, request_hash, state, response_status, response_json, created_at, lease_at')
           .eq('company_id', companyId).eq('request_id', key).maybeSingle();
         if (existing.error || !existing.data) return reply('OPERATION_UNAVAILABLE', 'Unable to read request; retry with the same request ID', 503, key);
         const row = existing.data;
@@ -48,21 +53,73 @@ export function generationOperation(endpoint: Endpoint, generate: (req: Request)
           return reply('IDEMPOTENCY_CONFLICT', 'Request ID was already used for another operation', 409, key);
         }
         if (row.state === 'completed') return NextResponse.json(withRequestId(row.response_json, key), { status: row.response_status });
-        return reply('OPERATION_IN_PROGRESS', 'Request is processing or requires reconciliation; retain this request ID', 409, key);
+        if (endpoint !== 'unit_create') return reply('OPERATION_IN_PROGRESS', 'Request is processing; retry with the same request ID', 409, key);
+        const leaseTime = Date.parse(row.lease_at || row.created_at);
+        if (row.state === 'processing' && (!Number.isFinite(leaseTime) || Date.now() - leaseTime < STALE_CLAIM_MS)) {
+          return reply('OPERATION_IN_PROGRESS', 'Request is still processing; retry with the same request ID shortly', 409, key);
+        }
+        const evidence = await reconcileUnitAttempt(db, companyId, user.id, key, hash, quantity);
+        if (evidence.kind === 'uncertain') return reply('OPERATION_RECONCILIATION_REQUIRED', 'Labels or quota may have changed; keep this request ID for reconciliation', 503, key);
+        const patch = evidence.kind === 'complete'
+          ? { state: 'completed', response_status: evidence.status, response_json: withRequestId(evidence.payload, key), completed_at: new Date().toISOString() }
+          : { state: 'processing', lease_at: claimedAt };
+        let cas = db.from('generation_operations').update(patch).eq('id', row.id).eq('company_id', companyId).eq('state', row.state);
+        cas = row.lease_at ? cas.eq('lease_at', row.lease_at) : cas.is('lease_at', null);
+        const recovered = await cas.select('id').maybeSingle();
+        if (recovered.error) return reply('OPERATION_UNAVAILABLE', 'Unable to recover request; retry with the same request ID', 503, key);
+        if (!recovered.data) return reply('OPERATION_IN_PROGRESS', 'Another retry claimed this request; retry with the same request ID shortly', 409, key);
+        if (evidence.kind === 'complete') return NextResponse.json(withRequestId(evidence.payload, key), { status: evidence.status });
+        operationId = row.id;
       }
-      if (!claim.data?.id) return reply('OPERATION_UNAVAILABLE', 'Request outcome unknown; retain this request ID', 503, key);
+      if (!operationId) return reply('OPERATION_UNAVAILABLE', 'Request outcome unknown; retain this request ID', 503, key);
 
       // Normalize both accepted header aliases so all downstream records use the same ID.
       const headers = new Headers(req.headers);
       headers.set('Idempotency-Key', key);
-      const response = await generate(new Request(req, { headers }));
-      const payload = withRequestId(await response.clone().json(), key);
+      let response: Response;
+      try {
+        response = await generate(new Request(req, { headers }));
+      } catch {
+        if (endpoint === 'unit_create') {
+          const evidence = await reconcileUnitAttempt(db, companyId, user.id, key, hash, quantity);
+          if (evidence.kind === 'complete') {
+            response = NextResponse.json(evidence.payload, { status: evidence.status });
+          } else if (evidence.kind === 'retry') {
+            const failed = await db.from('generation_operations').update({ state: 'failed' })
+              .eq('id', operationId).eq('company_id', companyId).eq('state', 'processing').eq('lease_at', claimedAt)
+              .select('id').maybeSingle();
+            if (!failed.error && failed.data) return reply('OPERATION_RETRYABLE', 'No labels or quota were committed; retry with the same request ID', 503, key);
+            return reply('OPERATION_RECONCILIATION_REQUIRED', 'Request outcome requires reconciliation; retain this request ID', 503, key);
+          } else {
+            return reply('OPERATION_RECONCILIATION_REQUIRED', 'Request outcome requires reconciliation; retain this request ID', 503, key);
+          }
+        } else {
+          return reply('OPERATION_RECONCILIATION_REQUIRED', 'Request outcome requires reconciliation; retain this request ID', 503, key);
+        }
+      }
+      let payload = withRequestId(await response.clone().json(), key);
+      let status = response.status;
+      if (endpoint === 'unit_create' && response.status >= 500) {
+        const evidence = await reconcileUnitAttempt(db, companyId, user.id, key, hash, quantity);
+        if (evidence.kind === 'retry') {
+          const failed = await db.from('generation_operations').update({ state: 'failed' })
+            .eq('id', operationId).eq('company_id', companyId).eq('state', 'processing').eq('lease_at', claimedAt)
+            .select('id').maybeSingle();
+          if (failed.error || !failed.data) return reply('OPERATION_RECONCILIATION_REQUIRED', 'Request outcome requires reconciliation; retain this request ID', 503, key);
+          return NextResponse.json(payload, { status: response.status });
+        }
+        if (evidence.kind === 'uncertain') return reply('OPERATION_RECONCILIATION_REQUIRED', 'Request outcome requires reconciliation; retain this request ID', 503, key);
+        if (evidence.kind === 'complete') {
+          payload = withRequestId(evidence.payload, key);
+          status = evidence.status;
+        }
+      }
       const stored = await db.from('generation_operations').update({
-        state: 'completed', response_status: response.status, response_json: payload,
+        state: 'completed', response_status: status, response_json: payload,
         completed_at: new Date().toISOString(),
-      }).eq('id', claim.data.id).eq('company_id', companyId).eq('state', 'processing').select('id').single();
+      }).eq('id', operationId).eq('company_id', companyId).eq('state', 'processing').eq('lease_at', claimedAt).select('id').single();
       if (stored.error || !stored.data) return reply('OPERATION_RECONCILIATION_REQUIRED', 'Result could not be recorded; retain this request ID', 503, key);
-      return NextResponse.json(payload, { status: response.status });
+      return NextResponse.json(payload, { status });
     } catch {
       return reply('OPERATION_RECONCILIATION_REQUIRED', 'Request outcome requires reconciliation; retain this request ID', 503, key || null);
     }

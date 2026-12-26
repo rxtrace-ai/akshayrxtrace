@@ -50,6 +50,7 @@ function getApiErrorMessage(payload: any, fallback: string) {
   const code = payload?.error?.code;
   if (code === 'OPERATION_IN_PROGRESS') return 'This request is already processing. Keep the same request ID and retry after the status changes.';
   if (code === 'OPERATION_RECONCILIATION_REQUIRED') return 'The request outcome is being reconciled. Retry with the same request ID; do not start a new generation.';
+  if (code === 'OPERATION_RETRYABLE') return 'No labels or quota were committed. Retry with the same request ID.';
   if (code === 'OPERATION_UNAVAILABLE') return 'The request could not be claimed. Retry the same action with its existing request ID.';
   if (payload?.error && typeof payload.error === 'object' && typeof payload.error.message === 'string') {
     return payload.error.message;
