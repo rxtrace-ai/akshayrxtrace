@@ -23,14 +23,20 @@ export async function POST(req: Request, route: { params: Promise<{ sessionId: s
   const expectedLevel = session.parent_level === 'box' ? 'unit' : session.parent_level === 'carton' ? 'box' : 'carton';
   const table = expectedLevel === 'unit' ? 'labels_units' : expectedLevel === 'box' ? 'boxes' : 'cartons';
   const codeColumn = expectedLevel === 'unit' ? 'serial' : 'sscc';
-  const { data: child, error: childError } = await admin.from(table).select(expectedLevel === 'unit' ? 'id,batch' : 'id').eq('company_id', context.companyId).eq(codeColumn, code).maybeSingle();
+  const { data: child, error: childError } = await admin.from(table).select(expectedLevel === 'unit' ? 'id,batch,sku_id' : 'id,sku_id').eq('company_id', context.companyId).eq(codeColumn, code).maybeSingle();
   const childData = child as any;
   let scanStatus = 'accepted';
   let detail: string | null = null;
   if (childError || !child) { scanStatus = 'invalid'; detail = 'Code not found for this company'; }
   else if (body?.packaging_level && body.packaging_level !== expectedLevel) { scanStatus = 'wrong_level'; detail = 'Scanned packaging level does not match the session'; }
   else if (expectedLevel === 'unit' && session.expected_batch && childData?.batch !== session.expected_batch) { scanStatus = 'wrong_batch'; detail = 'Scanned unit belongs to a different batch'; }
-  else {
+  else if (session.expected_sku_code) {
+    const { data: sku, error: skuError } = childData?.sku_id
+      ? await admin.from('skus').select('sku_code').eq('company_id', context.companyId).eq('id', childData.sku_id).maybeSingle()
+      : { data: null, error: null };
+    if (skuError || !sku || sku.sku_code !== session.expected_sku_code) { scanStatus = 'invalid'; detail = 'Scanned code belongs to a different or unlinked SKU'; }
+  }
+  if (scanStatus === 'accepted') {
     const { data: prior } = await admin.from('aggregation_scan_events').select('id').eq('company_id', context.companyId).eq('session_id', sessionId).eq('code', code).eq('scan_status', 'accepted').maybeSingle();
     if (prior) { scanStatus = 'duplicate'; detail = 'Code has already been scanned in this session'; }
   }

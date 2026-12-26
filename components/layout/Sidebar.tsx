@@ -31,6 +31,7 @@ const MENU = [
   { label: "Code Generation", path: "/dashboard/code-generation", icon: QrCode },
   { label: "Physical Aggregation", path: "/dashboard/code-generation/aggregation", icon: Boxes },
   { label: "Shipments", path: "/dashboard/shipments", icon: Package },
+  { label: "Offline Pack-Line", path: "/offline-pack-line", icon: ScanLine },
   { label: "Trace Hierarchy", path: "/dashboard/search", icon: Boxes },
   { label: "Plant Management", path: "/dashboard/plants", icon: TreeDeciduous },
   { label: "Seat Management", path: "/dashboard/seats", icon: Users },
