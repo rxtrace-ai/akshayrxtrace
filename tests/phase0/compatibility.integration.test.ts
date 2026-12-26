@@ -36,7 +36,7 @@ beforeAll(async()=>{
  GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon,authenticated,service_role;
  GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon,authenticated,service_role;
  CREATE TRIGGER billing_invoice_immutable BEFORE UPDATE ON billing_invoices FOR EACH ROW EXECUTE FUNCTION enforce_billing_invoice_immutable();`);
- for(const f of readdirSync('supabase/migrations').filter(f=>/^202612(25|26).*phase0.*\.sql$/.test(f)).sort()){
+ for(const f of readdirSync('supabase/migrations').filter(f=>/^202612(25|26).*phase0.*\.sql$/.test(f)||/^20261227010000_phase1_manufacturing_and_regulatory\.sql$/.test(f)).sort()){
    try{await db.exec(read('supabase/migrations/'+f))}catch(e:any){throw new Error(f+': '+e.message)}
  }
 },30000);
@@ -58,6 +58,21 @@ it('applies all forward migrations against catalog-derived tables, constraints, 
  OR coalesce(array_to_string(proconfig,',') LIKE '%search_path=pg_catalog, public, auth, extensions, pg_temp%',false))
  OR has_function_privilege('anon',p.oid,'EXECUTE') OR (proname NOT IN ('is_admin_rbac_user','get_company_entitlement_snapshot') AND has_function_privilege('authenticated',p.oid,'EXECUTE')))`);
  expect(r.rows).toEqual([]);
+ const phase1=await db.query<any>(`SELECT tablename,rowsecurity FROM pg_tables WHERE schemaname='public' AND tablename IN ('company_compliance_profiles','regulatory_integrations','regulatory_transactions','aggregation_sessions','aggregation_scan_events','print_manifests','label_dispositions') ORDER BY tablename`);
+ expect(phase1.rows).toHaveLength(7);expect(phase1.rows.every((row:any)=>row.rowsecurity)).toBe(true);
+});
+it('keeps Phase 1 tenant records inaccessible to direct client roles and available to server callers',async()=>{
+ expect((await db.query<any>(`SELECT has_table_privilege('authenticated','regulatory_integrations','SELECT') AS client,has_table_privilege('service_role','regulatory_integrations','SELECT') AS server`)).rows[0]).toEqual({client:false,server:true});
+ await expect(asRole('authenticated',()=>db.query('SELECT * FROM regulatory_integrations'))).rejects.toThrow(/permission denied/);
+ await server(`INSERT INTO company_compliance_profiles(company_id,country_code,profile_key,config) VALUES($1,'KE','kenya-configurable-v1','{}')`,[A]);
+ expect((await server('SELECT company_id FROM company_compliance_profiles')).rows[0].company_id).toBe(A);
+});
+it('prevents duplicate accepted physical scans and cross-company session events',async()=>{
+ const created=await server(`INSERT INTO aggregation_sessions(company_id,parent_level,parent_code) VALUES($1,'box','000123456789012343') RETURNING id`,[A]);
+ const sessionId=created.rows[0].id;
+ await server(`INSERT INTO aggregation_scan_events(company_id,session_id,idempotency_key,code,packaging_level,scan_status) VALUES($1,$2,'k1','SERIAL-1','unit','accepted')`,[A,sessionId]);
+ await expect(server(`INSERT INTO aggregation_scan_events(company_id,session_id,idempotency_key,code,packaging_level,scan_status) VALUES($1,$2,'k2','SERIAL-1','unit','accepted')`,[A,sessionId])).rejects.toThrow(/duplicate key/);
+ await expect(server(`INSERT INTO aggregation_scan_events(company_id,session_id,idempotency_key,code,packaging_level,scan_status) VALUES($1,$2,'foreign','SERIAL-2','unit','accepted')`,[B,sessionId])).rejects.toThrow(/foreign key/);
 });
 it('preserves existing cycle usage on first call, replay and timezone changes',async()=>{
  await db.query(`INSERT INTO usage_counters(company_id,metric_type,period_start,period_end,used_quantity) VALUES($1,'UNIT',current_date,current_date+30,7)`,[A]);

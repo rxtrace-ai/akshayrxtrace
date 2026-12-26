@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import Papa from 'papaparse';
 import Link from 'next/link';
 import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -15,6 +16,7 @@ import DataMatrixComponent from '@/components/custom/DataMatrixComponent';
 import { useSubscriptionSummary } from '@/lib/hooks/useSubscriptionSummary';
 import { exportLabels as exportLabelsUtil, LabelData } from '@/lib/labelExporter';
 import { LABEL_CODE_TYPE_OPTIONS, normalizeLabelCodeType, type LabelCodeType } from '@/lib/labelCodeType';
+import { serializeUnitCodesCsv } from '@/lib/serialization/csv';
 
 type UnitSkuMaster = {
   id: string;
@@ -99,12 +101,15 @@ export default function UnitCodeGenerationPage() {
   const [selectedId, setSelectedId] = useState('');
   const [quantity, setQuantity] = useState(1);
   const [codeType, setCodeType] = useState<LabelCodeType>('DATAMATRIX');
+  const [complianceProfile, setComplianceProfile] = useState<'universal' | 'kenya'>('universal');
+  const [productRegistration, setProductRegistration] = useState('');
   const [complianceAck, setComplianceAck] = useState(false);
   const [generated, setGenerated] = useState<GeneratedUnit[]>([]);
   const [loadingMaster, setLoadingMaster] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [importStatus, setImportStatus] = useState('');
 
   useEffect(() => {
     (async () => {
@@ -171,6 +176,8 @@ export default function UnitCodeGenerationPage() {
         unit_sku_master_id: selected.id,
         quantity,
         code_type: codeType,
+        compliance_profile: complianceProfile,
+        product_registration: productRegistration.trim() || null,
         compliance_ack: true,
       });
       if (pendingRequest.current?.body !== requestBody) {
@@ -237,9 +244,41 @@ export default function UnitCodeGenerationPage() {
         format,
         `unit_labels_${new Date().toISOString().split('T')[0].replace(/-/g, '')}.${format.toLowerCase()}`
       );
+      const manifestFormat = format === 'ZIP' || format === 'PRINT' ? 'png' : format.toLowerCase();
+      await fetch('/api/print/manifests', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ format: manifestFormat, item_count: generated.length }),
+      });
     } catch (err: any) {
       setError(err?.message || 'Failed to export generated labels.');
     }
+  }
+
+  function handleCsvExport() {
+    if (!generated.length) return;
+    const csv = serializeUnitCodesCsv(generated.map((item) => ({ ...item, mfd: selected?.mfd })));
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const anchor = document.createElement('a'); anchor.href = url; anchor.download = `unit_serials_${new Date().toISOString().slice(0, 10)}.csv`; anchor.click(); URL.revokeObjectURL(url);
+    void fetch('/api/print/manifests', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ format: 'csv', item_count: generated.length }) });
+  }
+
+  async function handleExternalImport(file: File) {
+    setImportStatus('Validating external serial file…');
+    Papa.parse<Record<string, string>>(file, {
+      header: true, skipEmptyLines: true,
+      complete: async ({ data, errors, meta }) => {
+        if (errors.length || !meta.fields?.length) { setImportStatus(errors[0]?.message || 'CSV header row is required.'); return; }
+        const required = ['sku_code', 'gtin', 'batch', 'expiry_date', 'serial_number'];
+        const present = new Set(meta.fields.map((field) => field.trim().toLowerCase()));
+        if (required.some((field) => !present.has(field))) { setImportStatus(`Required CSV columns: ${required.join(', ')}`); return; }
+        try {
+          const res = await fetch('/api/erp/ingest/unit', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': createIdempotencyKey() }, body: JSON.stringify({ rows: data }) });
+          const result = await res.json();
+          if (!res.ok) throw new Error(result?.error || result?.message || 'External serial import failed');
+          setImportStatus(`Imported ${result.imported ?? 0}; duplicates ${result.duplicates ?? 0}; invalid ${result.invalid ?? 0}. ERP ingestion mode and quota rules apply.`);
+        } catch (error) { setImportStatus(error instanceof Error ? error.message : 'External serial import failed'); }
+      },
+    });
   }
 
   return (
@@ -333,6 +372,14 @@ export default function UnitCodeGenerationPage() {
                     </SelectContent>
                   </Select>
                 </div>
+                <div>
+                  <Label htmlFor="compliance-profile">Compliance profile</Label>
+                  <Select value={complianceProfile} onValueChange={(value: 'universal' | 'kenya') => setComplianceProfile(value)}>
+                    <SelectTrigger id="compliance-profile"><SelectValue /></SelectTrigger>
+                    <SelectContent><SelectItem value="universal">Universal GS1</SelectItem><SelectItem value="kenya">Kenya configurable profile</SelectItem></SelectContent>
+                  </Select>
+                </div>
+                {complianceProfile === 'kenya' && <div><Label htmlFor="kenya-reg">Kenya product registration identifier *</Label><Input id="kenya-reg" value={productRegistration} onChange={(event) => setProductRegistration(event.target.value)} maxLength={80} placeholder="Enter approved product registration ID" /></div>}
               </div>
 
               {selected ? (
@@ -379,6 +426,13 @@ export default function UnitCodeGenerationPage() {
               >
                 {generating ? 'Generating...' : 'Generate Unit Codes'}
               </Button>
+            </CardContent>
+          </Card>
+          <Card className="border-gray-200">
+            <CardHeader><CardTitle className="text-lg font-semibold">External serial import</CardTitle><CardDescription>CSV imports use the existing ERP ingestion path and its current entitlement, audit, duplicate and company checks.</CardDescription></CardHeader>
+            <CardContent className="space-y-3"><Input type="file" accept=".csv,text/csv" onChange={(event) => { const file = event.target.files?.[0]; if (file) void handleExternalImport(file); }} />
+              <p className="text-xs text-gray-600">Required headers: sku_code, gtin, batch, expiry_date, serial_number. Unit ingestion must be enabled in ERP settings.</p>
+              {importStatus && <p className="text-sm" role="status">{importStatus}</p>}
             </CardContent>
           </Card>
         </div>
@@ -434,6 +488,7 @@ export default function UnitCodeGenerationPage() {
                 <Download className="w-4 h-4 mr-2" />
                 PDF
               </Button>
+              <Button type="button" variant="outline" className="border-gray-300" disabled={generated.length === 0} onClick={handleCsvExport}>CSV</Button>
               <Button type="button" variant="outline" className="border-gray-300" disabled={generated.length === 0} onClick={() => void handleExport('PNG')}>
                 <Package className="w-4 h-4 mr-2" />
                 PNG

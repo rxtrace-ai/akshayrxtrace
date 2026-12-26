@@ -20,6 +20,8 @@ import {
   Users,
   CreditCard,
   Smartphone,
+  Printer,
+  Globe2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -27,6 +29,7 @@ const MENU = [
   { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
   { label: "SKU Master", path: "/dashboard/sku", icon: Package },
   { label: "Code Generation", path: "/dashboard/code-generation", icon: QrCode },
+  { label: "Physical Aggregation", path: "/dashboard/code-generation/aggregation", icon: Boxes },
   { label: "Trace Hierarchy", path: "/dashboard/search", icon: Boxes },
   { label: "Plant Management", path: "/dashboard/plants", icon: TreeDeciduous },
   { label: "Seat Management", path: "/dashboard/seats", icon: Users },
@@ -34,6 +37,8 @@ const MENU = [
   { label: "Add-ons", path: "/dashboard/add-ons", icon: CreditCard },
   { label: "Handsets", path: "/dashboard/handsets", icon: Smartphone },
   { label: "Scan Logs", path: "/dashboard/scans", icon: ScanLine },
+  { label: "Regulatory Submissions", path: "/dashboard/reports/regulatory-submissions", icon: Globe2 },
+  { label: "Print Center", path: "/dashboard/operations/print-center", icon: Printer },
   { label: "Reports", path: "/dashboard/audit", icon: FileText },
   { label: "Help & Support", path: "/dashboard/help", icon: HelpCircle },
   { label: "Settings", path: "/dashboard/settings", icon: Settings },

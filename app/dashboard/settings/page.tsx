@@ -207,6 +207,7 @@ export default function SettingsPage() {
       <div>
         <h1 className="text-3xl font-semibold tracking-tight">Settings</h1>
         <p className="text-gray-500 mt-2">Pilot configuration and system setup.</p>
+        <Button asChild variant="outline" className="mt-4"><Link href="/dashboard/settings/integrations/regulatory-portals">Regulatory Integrations</Link></Button>
       </div>
 
       <div className="bg-white border border-gray-200 rounded-2xl shadow-sm p-6 space-y-4">

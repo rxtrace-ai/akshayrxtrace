@@ -1,0 +1,55 @@
+import { NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { phase1Context } from '@/lib/phase1/auth';
+import { encryptIntegrationSecret } from '@/lib/integrations/credentialVault';
+import { KENYA_DEFAULT_PROFILE } from '@/lib/compliance/kenya';
+
+export const runtime = 'nodejs';
+
+export async function GET() {
+  const { context, response } = await phase1Context(true);
+  if (!context) return response!;
+  const admin = getSupabaseAdmin();
+  const [profiles, integrations] = await Promise.all([
+    admin.from('company_compliance_profiles').select('id,country_code,profile_key,enabled,config,updated_at').eq('company_id', context.companyId).order('country_code'),
+    admin.from('regulatory_integrations').select('id,provider_key,country_code,mode,enabled,protocol_confirmed,connection_status,connection_checked_at,updated_at,credential_ciphertext').eq('company_id', context.companyId),
+  ]);
+  if (profiles.error || integrations.error) return NextResponse.json({ error: 'Unable to load regulatory configuration' }, { status: 500 });
+  const { data: lastSubmission } = await admin.from('regulatory_transactions').select('status,submitted_at,request_id').eq('company_id', context.companyId).eq('provider_key', 'trusttags').order('submitted_at', { ascending: false }).limit(1).maybeSingle();
+  return NextResponse.json({ profiles: profiles.data, last_submission: lastSubmission, integrations: integrations.data.map(({ credential_ciphertext, ...row }) => ({ ...row, credential_configured: Boolean(credential_ciphertext) })) });
+}
+
+export async function PUT(req: Request) {
+  const { context, response } = await phase1Context(true);
+  if (!context) return response!;
+  let body: any;
+  try { body = await req.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }
+  const country = String(body?.country_code || '').toUpperCase();
+  const provider = String(body?.provider_key || '').toLowerCase();
+  if (!['KE'].includes(country) || !['trusttags'].includes(provider)) return NextResponse.json({ error: 'Unsupported country or provider' }, { status: 400 });
+  const mode = body?.mode === 'production' ? 'production' : 'sandbox';
+  const endpointUrl = body?.endpoint_url ? String(body.endpoint_url) : null;
+  if (endpointUrl) {
+    try { const parsed = new URL(endpointUrl); if (parsed.protocol !== 'https:') throw new Error(); }
+    catch { return NextResponse.json({ error: 'Endpoint must be a valid HTTPS URL' }, { status: 400 }); }
+  }
+  let credentialCiphertext: string | undefined;
+  if (body?.credential) {
+    try { credentialCiphertext = encryptIntegrationSecret(String(body.credential)); }
+    catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : 'Credential encryption failed' }, { status: 503 }); }
+  }
+  const admin = getSupabaseAdmin();
+  const configuration = {
+    company_id: context.companyId, country_code: country, provider_key: provider, mode,
+    enabled: Boolean(body?.enabled), endpoint_url: endpointUrl,
+    protocol_confirmed: false, connection_status: credentialCiphertext && endpointUrl ? 'configured' : 'not_connected',
+    updated_by: context.userId, updated_at: new Date().toISOString(),
+    ...(credentialCiphertext ? { credential_ciphertext: credentialCiphertext } : {}),
+  };
+  const { error } = await admin.from('regulatory_integrations').upsert(configuration, { onConflict: 'company_id,provider_key' });
+  if (error) return NextResponse.json({ error: 'Unable to save regulatory configuration' }, { status: 500 });
+  const profile = { company_id: context.companyId, country_code: country, profile_key: KENYA_DEFAULT_PROFILE.profileId, enabled: Boolean(body?.profile_enabled ?? body?.enabled), config: { ...KENYA_DEFAULT_PROFILE, identifiers: body?.profile?.identifiers || {}, fields: body?.profile?.fields || KENYA_DEFAULT_PROFILE.fields }, updated_by: context.userId, updated_at: new Date().toISOString() };
+  const { error: profileError } = await admin.from('company_compliance_profiles').upsert(profile, { onConflict: 'company_id,country_code,profile_key' });
+  if (profileError) return NextResponse.json({ error: 'Integration saved; compliance profile update failed' }, { status: 500 });
+  return NextResponse.json({ ok: true, credential_configured: Boolean(credentialCiphertext), live_submission: false, message: 'Saved. TrustTags connection testing and live submission remain disabled until the vendor API contract and sandbox are verified.' });
+}

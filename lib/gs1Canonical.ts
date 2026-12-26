@@ -11,7 +11,7 @@
  * - Fixed-length AIs: 01 (14), 17 (6), 11 (6)
  * - Variable-length AIs: 10, 21, 91, 92 (terminated with FNC1)
  * 
- * Format: 01GTIN17YYMMDD10BATCH<FNC1>21SERIAL<FNC1>[11MFG<FNC1>][91MRP<FNC1>][92SKU]
+ * Format: 01GTIN[11MFG]17YYMMDD10BATCH<FNC1>21SERIAL[<FNC1>91MRP][<FNC1>92SKU]
  */
 
 const FNC1 = String.fromCharCode(29); // ASCII Group Separator (GS)
@@ -210,16 +210,13 @@ export function generateCanonicalGS1(params: GS1GenerationParams): string {
   
   // Build payload: Fixed-length AIs first
   let payload = `01${gtin14}`;
+  if (mfgYYMMDD) payload += `11${mfgYYMMDD}`;
   payload += `17${expiryYYMMDD}`;
 
   // Variable-length AIs with FNC1 termination
   payload += `10${batch}${FNC1}`;
   payload += `21${serial}${FNC1}`;
 
-  if (mfgYYMMDD) {
-    payload += `11${mfgYYMMDD}${FNC1}`;
-  }
-  
   // Optional internal AIs
   if (params.mrp !== undefined) {
     const mrp = normalizeMRP(params.mrp);

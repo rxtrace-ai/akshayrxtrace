@@ -4,7 +4,8 @@ import { generationOperation } from '@/lib/codeGeneration/operation';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { supabaseServer } from '@/lib/supabase/server';
-import { generateCanonicalGS1 } from '@/lib/gs1Canonical';
+import { buildUniversalGs1 } from '@/lib/gs1/universal';
+import { KENYA_DEFAULT_PROFILE, validateKenyaBatch } from '@/lib/compliance/kenya';
 import { resolveCodeMode } from '@/lib/codeMode';
 import { buildPicUnitPayload } from '@/lib/picPayload';
 import { resolveCompanyIdFromRequest } from '@/lib/company/resolve';
@@ -154,6 +155,8 @@ async function generate(req: Request) {
       quantity,
       code_type,
       compliance_ack,
+      compliance_profile,
+      product_registration,
     } = body;
 
     if (requestedCompanyId && requestedCompanyId !== authCompanyId) {
@@ -252,6 +255,24 @@ async function generate(req: Request) {
       gtinForStorage = validation.normalized;
     }
 
+    if (compliance_profile === 'kenya') {
+      if (codeMode !== 'GS1') {
+        const response = errorResponse('VALIDATION_ERROR', 'The Kenya profile requires a valid GS1 GTIN.', 400);
+        return NextResponse.json(response.payload, { status: response.status });
+      }
+      const { data: storedProfile } = await supabase.from('company_compliance_profiles')
+        .select('config,enabled').eq('company_id', authCompanyId).eq('country_code', 'KE').limit(1).maybeSingle();
+      const profile = storedProfile?.config ? { ...KENYA_DEFAULT_PROFILE, ...(storedProfile.config as Record<string, any>), active: storedProfile.enabled !== false } : KENYA_DEFAULT_PROFILE;
+      const profileErrors = validateKenyaBatch(profile, {
+        gtin: gtinForStorage, batch: resolvedBatch, mfd: masterSnapshot.mfd,
+        expiry: resolvedExpiry, productRegistration: String(product_registration || '').trim() || profile.identifiers.productRegistration,
+      });
+      if (profileErrors.length) {
+        const response = errorResponse('COMPLIANCE_VALIDATION_ERROR', profileErrors.join('; '), 400);
+        return NextResponse.json(response.payload, { status: response.status });
+      }
+    }
+
     const { data: sku, error: skuErr } = await supabase
       .from('skus')
       .select('id')
@@ -298,6 +319,8 @@ async function generate(req: Request) {
       meta: {
         source: 'unit_create',
         unit_sku_master_id: unit_sku_master_id.trim(),
+        compliance_profile: compliance_profile === 'kenya' ? 'kenya-configurable-v1' : 'universal-gs1',
+        ...(compliance_profile === 'kenya' ? { product_registration: String(product_registration || '').trim() } : {}),
       },
     });
     const batchLogId = batchLog.id;
@@ -305,9 +328,10 @@ async function generate(req: Request) {
 
     const buildPayloadForSerial = (serial: string) =>
       codeMode === 'GS1'
-        ? generateCanonicalGS1({
+        ? buildUniversalGs1({
             gtin: gtinForStorage,
             expiry: resolvedExpiry,
+            mfd: masterSnapshot.mfd,
             batch: resolvedBatch,
             serial,
           })

@@ -1,0 +1,32 @@
+import { NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { phase1ScanContext, canUsePlant } from '@/lib/phase1/auth';
+
+export const runtime = 'nodejs';
+
+export async function POST(_req: Request, route: { params: Promise<{ sessionId: string }> }) {
+  const { context, response } = await phase1ScanContext(_req);
+  if (!context) return response!;
+  const { sessionId } = await route.params;
+  const admin = getSupabaseAdmin();
+  const { data: session } = await admin.from('aggregation_sessions').select('*').eq('id', sessionId).eq('company_id', context.companyId).maybeSingle();
+  if (!session) return NextResponse.json({ error: 'Aggregation session not found' }, { status: 404 });
+  if (session.status === 'reconciled') return NextResponse.json({ item: session, duplicate: true });
+  if (session.status !== 'open') return NextResponse.json({ error: 'Aggregation session is closed' }, { status: 409 });
+  if (!await canUsePlant(context, session.plant_id)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
+  const { data: events, error: eventError } = await admin.from('aggregation_scan_events').select('code,scan_status').eq('company_id', context.companyId).eq('session_id', sessionId).eq('scan_status', 'accepted').order('scanned_at');
+  if (eventError) return NextResponse.json({ error: 'Unable to reconcile scan history' }, { status: 500 });
+  const children = (events || []).map((event: any) => event.code);
+  if (!children.length) return NextResponse.json({ error: 'No accepted child scans to reconcile' }, { status: 400 });
+  if (session.expected_child_count != null && children.length !== session.expected_child_count) {
+    return NextResponse.json({ error: 'Scanned child count does not match expected quantity', expected: session.expected_child_count, scanned: children.length }, { status: 409 });
+  }
+  const level = session.parent_level === 'box' ? 'unit' : session.parent_level;
+  const { error } = await admin.rpc('phase0_aggregate', {
+    p_company_id: context.companyId, p_level: level, p_parent_code: session.parent_code, p_child_codes: children,
+  });
+  if (error) return NextResponse.json({ error: error.message.includes('ALREADY_AGGREGATED') ? 'One or more child codes are already assigned to another parent' : 'Aggregation could not be reconciled' }, { status: 409 });
+  const { data: updated, error: updateError } = await admin.from('aggregation_sessions').update({ status: 'reconciled', completed_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('company_id', context.companyId).eq('id', sessionId).eq('status', 'open').select('*').maybeSingle();
+  if (updateError || !updated) return NextResponse.json({ error: 'Aggregation committed; session status update requires reconciliation' }, { status: 500 });
+  return NextResponse.json({ item: updated, child_count: children.length });
+}
