@@ -78,7 +78,14 @@ export function generationOperation(endpoint: Endpoint, generate: (req: Request)
       headers.set('Idempotency-Key', key);
       let response: Response;
       try {
-        response = await generate(new Request(req, { headers }));
+        // Forward the parsed payload as a fresh body. Reusing an incoming
+        // streaming Request can fail after its clone has been read on the
+        // deployed runtime, before the generator reaches any database write.
+        response = await generate(new Request(req.url, {
+          method: req.method,
+          headers,
+          body: JSON.stringify(body),
+        }));
       } catch {
         if (endpoint === 'unit_create') {
           const evidence = await reconcileUnitAttempt(db, companyId, user.id, key, hash, quantity);

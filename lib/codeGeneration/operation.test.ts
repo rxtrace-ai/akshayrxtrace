@@ -112,6 +112,29 @@ describe('generation operation claims', () => {
     expect((await post(request())).status).toBe(200);
     expect(generate).toHaveBeenCalledTimes(2);
   });
+  it('retries the live failed request with its original ID and JSON payload', async () => {
+    const key = '875d16c6-87d6-4c70-960f-ef5e1fdc694d';
+    const body = { request_id: key, unit_sku_master_id: 'sku-1', quantity: 1, code_type: 'DATAMATRIX', compliance_ack: true, compliance_profile: 'universal' };
+    rows.set(`company-a:${key}`, {
+      id: '5e2bd19e-74eb-4059-9d60-37e09aaf8ebd', company_id: 'company-a', actor_id: 'user-a',
+      endpoint: 'unit_create', request_id: key,
+      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody(body),
+      state: 'failed', created_at: '2026-12-26T10:55:55.994Z', lease_at: '2026-12-26T12:10:30.367Z',
+      response_status: null, response_json: null,
+    });
+    const generate = vi.fn(async (forwarded: Request) => {
+      expect(forwarded.headers.get('Idempotency-Key')).toBe(key);
+      expect(await forwarded.json()).toEqual(body);
+      return Response.json({ success: true, items: [{ serial: 'one' }] });
+    });
+    const post = generationOperation('unit_create', generate);
+    const first = await post(request(key, body));
+    expect(first.status).toBe(200);
+    expect((await first.json()).request_id).toBe(key);
+    expect(rows.get(`company-a:${key}`).state).toBe('completed');
+    expect((await post(request(key, body))).status).toBe(200);
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
   it('returns the committed label result when the generator reports a late server error', async () => {
     mocks.reconcile.mockResolvedValue({ kind: 'complete', status: 200, payload: { success: true, items: [{ serial: 'committed' }] } });
     const generate = vi.fn(async () => Response.json({ success: false }, { status: 500 }));
