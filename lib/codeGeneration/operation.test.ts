@@ -54,6 +54,13 @@ describe('generation operation claims', () => {
     expect(await (await post(request())).json()).toEqual({ serials: ['a','b'] });
     expect(generate).toHaveBeenCalledTimes(1);
   });
+  it('treats a new user action as a new request ID', async () => {
+    const generate = vi.fn(async () => Response.json({ ok: true }));
+    const post = generationOperation('unit_create', generate);
+    await post(request('request-a'));
+    await post(request('request-b'));
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
   it('allows only one concurrent worker for a duplicate request', async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });

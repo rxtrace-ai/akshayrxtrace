@@ -12,7 +12,10 @@ type SessionRow = {
   response_status: number;
   error_message: string | null;
   result_json: any;
+  updated_at: string;
 };
+
+const STALE_IMPORT_AFTER_MS = 15 * 60 * 1000;
 
 export class ErpImportIdempotencyError extends Error {
   constructor(message: string) {
@@ -42,7 +45,7 @@ export async function beginErpImportSession(params: {
 
   const { data: existing, error: existingError } = await supabase
     .from('erp_import_sessions')
-    .select('id, request_hash, status, response_status, error_message, result_json')
+    .select('id, request_hash, status, response_status, error_message, result_json, updated_at')
     .eq('company_id', companyId)
     .eq('import_type', importType)
     .eq('idempotency_key', idempotencyKey)
@@ -59,6 +62,24 @@ export async function beginErpImportSession(params: {
     }
 
     if (existingSession.status === 'processing') {
+      const staleBefore = new Date(Date.now() - STALE_IMPORT_AFTER_MS).toISOString();
+      if (existingSession.updated_at && existingSession.updated_at < staleBefore) {
+        // Claim recovery is a compare-and-set on the old timestamp. Only one retry
+        // can win, and the unique serial constraints still protect against duplicates
+        // if the original worker eventually resumes.
+        const { data: recovered, error: recoveryError } = await supabase
+          .from('erp_import_sessions')
+          .update({ status: 'processing', response_status: 202, error_message: 'Recovered stale import lease', updated_at: new Date().toISOString() })
+          .eq('id', existingSession.id)
+          .eq('status', 'processing')
+          .eq('updated_at', existingSession.updated_at)
+          .select('id')
+          .maybeSingle();
+        if (!recoveryError && recovered?.id) {
+          logWarn('ERP_IMPORT_SESSION_STALE_RECOVERED', { operation: 'erp_import_session', companyId, session_id: existingSession.id, idempotency_key: idempotencyKey });
+          return { mode: 'new', sessionId: existingSession.id };
+        }
+      }
       logWarn('ERP_IMPORT_SESSION_IN_PROGRESS_REPLAY', {
         operation: 'erp_import_session',
         companyId,

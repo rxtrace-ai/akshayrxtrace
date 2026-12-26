@@ -23,6 +23,7 @@ export default function ReceiveFromTrustTagsPage() {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [request, setRequest] = useState<{ id: string; status: string; at: string } | null>(null);
+  const [requestId, setRequestId] = useState<string | null>(null);
   const selected = useMemo(() => skus.find((item) => item.id === selectedId), [skus, selectedId]);
 
   useEffect(() => { fetch('/api/skus?scope=unit_master', { cache: 'no-store' }).then((r) => r.json()).then((out) => { const items = out.items || []; setSkus(items); if (items[0]) setSelectedId(items[0].id); }).catch(() => setMessage('Could not load products.')); }, []);
@@ -52,12 +53,14 @@ export default function ReceiveFromTrustTagsPage() {
   async function saveAccepted() {
     if (!selected || !rows.length) return;
     setBusy(true); setMessage('');
-    const requestId = crypto.randomUUID();
+    const activeRequestId = requestId || crypto.randomUUID();
+    setRequestId(activeRequestId);
     try {
-      const response = await fetch('/api/erp/ingest/unit', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': requestId }, body: JSON.stringify({ rows: rows.map((row) => ({ sku_code: selected.sku_code, gtin: selected.gtin, batch: selected.batch, expiry_date: selected.expiry, mfd: selected.mfd, serial_number: row.serial_number ?? row.serial })) }) });
+      const response = await fetch('/api/erp/ingest/unit', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': activeRequestId }, body: JSON.stringify({ rows: rows.map((row) => ({ sku_code: selected.sku_code, gtin: selected.gtin, batch: selected.batch, expiry_date: selected.expiry, mfd: selected.mfd, serial_number: row.serial_number ?? row.serial })) }) });
       const data = await response.json();
-      if (!response.ok) throw new Error(data?.error || 'Could not save serials.');
-      setRequest({ id: requestId, status: data?.success === false ? 'partial' : 'saved', at: new Date().toISOString() });
+      if (!response.ok) throw new Error(data?.code === 'import_in_progress' ? 'This receipt is still processing. Retry with the same request ID.' : data?.error || 'Could not save serials.');
+      setRequest({ id: activeRequestId, status: data?.success === false ? 'partial' : 'saved', at: new Date().toISOString() });
+      setRequestId(null);
       setMessage(`Serial receipt saved. Imported ${data?.results?.imported ?? rows.length}; rejected ${data?.results?.invalid ?? 0}.`);
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not save serials.'); }
     finally { setBusy(false); }
