@@ -283,9 +283,10 @@ export default function UnitCodeGenerationPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-semibold text-gray-900 mb-1.5">Unit Code Generation</h1>
+      <div className="flex items-start justify-between gap-3">
+        <div><h1 className="text-3xl font-semibold text-gray-900 mb-1.5">Unit Code Generation</h1>
         <p className="text-sm text-gray-600">Select a SKU Master record, enter quantity, choose QR or DataMatrix, and generate unique serialized Unit codes.</p>
+        </div><Button variant="outline" asChild><Link href="/dashboard/code-generation/unit/receive">Receive from TrustTags</Link></Button>
       </div>
 
       <Alert className="bg-blue-50 border-blue-200">
