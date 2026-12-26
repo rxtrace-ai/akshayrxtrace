@@ -50,8 +50,8 @@ describe('generation operation claims', () => {
       return Response.json({ serials: ['a','b'] });
     });
     const post = generationOperation('unit_create', generate);
-    expect(await (await post(request())).json()).toEqual({ serials: ['a','b'] });
-    expect(await (await post(request())).json()).toEqual({ serials: ['a','b'] });
+    expect(await (await post(request())).json()).toEqual({ serials: ['a','b'], request_id: 'request-1' });
+    expect(await (await post(request())).json()).toEqual({ serials: ['a','b'], request_id: 'request-1' });
     expect(generate).toHaveBeenCalledTimes(1);
   });
   it('treats a new user action as a new request ID', async () => {
@@ -68,7 +68,9 @@ describe('generation operation claims', () => {
     const post = generationOperation('unit_create', generate);
     const first = post(request());
     await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(1));
-    expect((await post(request())).status).toBe(409);
+    const duplicate = await post(request());
+    expect(duplicate.status).toBe(409);
+    expect((await duplicate.json()).request_id).toBe('request-1');
     release(); expect((await first).status).toBe(200);
     expect(generate).toHaveBeenCalledTimes(1);
   });
@@ -85,7 +87,9 @@ describe('generation operation claims', () => {
     const generate = vi.fn(async () => { throw new Error('timeout after insert'); });
     const post = generationOperation('unit_create', generate);
     expect((await post(request())).status).toBe(503);
-    expect((await post(request())).status).toBe(409);
+    const retry = await post(request());
+    expect(retry.status).toBe(409);
+    expect((await retry.json()).request_id).toBe('request-1');
     expect(generate).toHaveBeenCalledTimes(1);
     const success = vi.fn(async () => Response.json({ ok: true }));
     const next = generationOperation('unit_create', success); failSave = true;
@@ -99,7 +103,14 @@ describe('generation operation claims', () => {
     await post(request());
     const replay = await post(request());
     expect(replay.status).toBe(500);
-    expect(await replay.json()).toEqual({ imported: 1, error: 'partial insertion' });
+    expect(await replay.json()).toEqual({ imported: 1, error: 'partial insertion', request_id: 'request-1' });
     expect(generate).toHaveBeenCalledTimes(1);
+  });
+  it('rejects a payload request ID that differs from the header', async () => {
+    const generate = vi.fn();
+    const response = await generationOperation('unit_create', generate)(request('request-1', { request_id: 'request-2' }));
+    expect(response.status).toBe(400);
+    expect((await response.json()).request_id).toBe('request-1');
+    expect(generate).not.toHaveBeenCalled();
   });
 });

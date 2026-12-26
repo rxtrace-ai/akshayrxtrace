@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 type BatchRow = {
   id: string;
   batch_no: string;
+  request_id: string | null;
   generation_family: "UNIT" | "SSCC";
   source: string;
   status: "PENDING" | "SUCCESS" | "PARTIAL_FAILED" | "FAILED";
@@ -250,6 +251,7 @@ export default function CodeGenerationAuditPage() {
                     >
                       {row.batch_no}
                     </button>
+                    {row.request_id && <div className="mt-1 break-all font-mono text-xs text-gray-500">Request ID: {row.request_id}</div>}
                   </div>
                   <div className="col-span-2">
                     <div>{row.sku_code_snapshot}</div>

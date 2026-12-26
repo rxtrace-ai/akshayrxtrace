@@ -4,6 +4,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Papa from 'papaparse';
 import Link from 'next/link';
 import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
+import { UnitGenerationRecovery } from '@/components/codeGeneration/UnitGenerationRecovery';
+import { clearUnitGenerationAttempt, createUnitGenerationAttempt, readUnitGenerationAttempt, type UnitGenerationAttempt } from '@/lib/codeGeneration/browserAttempt';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -84,7 +86,10 @@ function formatDate(value: string | null | undefined) {
 }
 
 export default function UnitCodeGenerationPage() {
-  const pendingRequest = useRef<{ body: string; key: string } | null>(null);
+  const pendingRequest = useRef<UnitGenerationAttempt | null>(null);
+  const inFlight = useRef(false);
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
+  const [attemptStatus, setAttemptStatus] = useState<'idle' | 'processing' | 'reconciliation' | 'failed'>('idle');
   const { data: entitlementSummary } = useSubscriptionSummary();
   const generationDecision = entitlementSummary?.decisions?.generation;
   const subscriptionActive = entitlementSummary?.subscriptionStatus?.status === 'active';
@@ -114,6 +119,22 @@ export default function UnitCodeGenerationPage() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [importStatus, setImportStatus] = useState('');
+
+  useEffect(() => {
+    const saved = readUnitGenerationAttempt(window.localStorage);
+    if (!saved) return;
+    pendingRequest.current = saved;
+    setActiveRequestId(saved.requestId);
+    setAttemptStatus('reconciliation');
+    setError('A previous generation request needs reconciliation. Retry with the same Request ID.');
+    const body = JSON.parse(saved.body);
+    setSelectedId(body.unit_sku_master_id);
+    setQuantity(body.quantity);
+    setCodeType(normalizeLabelCodeType(body.code_type));
+    setComplianceProfile(body.compliance_profile === 'kenya' ? 'kenya' : 'universal');
+    setProductRegistration(body.product_registration || '');
+    setComplianceAck(Boolean(body.compliance_ack));
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -149,57 +170,66 @@ export default function UnitCodeGenerationPage() {
         ? `Per request limit exceeded. Maximum ${MAX_CODES_PER_REQUEST.toLocaleString()} codes per request.`
         : null;
 
-  async function handleGenerate() {
+  async function handleGenerate(retry = false) {
+    if (inFlight.current) return;
     setError(null);
     setSuccess(null);
 
-    if (!canGenerate) {
+    if (!retry && activeRequestId) {
+      setError('Resolve the pending request before starting another generation.');
+      return;
+    }
+    if (!retry && !canGenerate) {
       setError(generationBlockMessage);
       return;
     }
-    if (!selected) {
+    if (!retry && !selected) {
       setError('Select a SKU Master record first.');
       return;
     }
-    if (!complianceAck) {
+    if (!retry && !complianceAck) {
       setError('You must confirm compliance to generate codes.');
       return;
     }
-    if (!Number.isInteger(quantity) || quantity <= 0) {
+    if (!retry && (!Number.isInteger(quantity) || quantity <= 0)) {
       setError('Quantity must be a positive integer.');
       return;
     }
-    if (singleLimitError) {
+    if (!retry && singleLimitError) {
       setError(singleLimitError);
       return;
     }
 
     try {
+      inFlight.current = true;
       setGenerating(true);
-      const requestBody = JSON.stringify({
-        unit_sku_master_id: selected.id,
+      setAttemptStatus('processing');
+      const input = {
+        unit_sku_master_id: selected?.id || '',
         quantity,
         code_type: codeType,
         compliance_profile: complianceProfile,
         product_registration: productRegistration.trim() || null,
         compliance_ack: true,
-      });
-      if (pendingRequest.current?.body !== requestBody) {
-        pendingRequest.current = { body: requestBody, key: createIdempotencyKey() };
-      }
-      const idempotencyKey = pendingRequest.current.key;
+      };
+      const attempt = retry
+        ? pendingRequest.current || readUnitGenerationAttempt(window.localStorage)
+        : createUnitGenerationAttempt(window.localStorage, input, createIdempotencyKey);
+      if (!attempt) throw new Error('The saved request is unavailable. Contact support with the displayed Request ID.');
+      pendingRequest.current = attempt;
+      setActiveRequestId(attempt.requestId);
       const res = await fetch('/api/unit/create', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Idempotency-Key': idempotencyKey,
+          'Idempotency-Key': attempt.requestId,
         },
-        body: requestBody,
+        body: attempt.body,
       });
 
       const out = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (res.status === 400 || res.status === 401) pendingRequest.current = null;
+        setAttemptStatus(out?.error?.code?.startsWith('OPERATION_') ? 'reconciliation' : 'failed');
         throw new Error(getApiErrorMessage(out, 'Unable to generate unit codes right now. Please retry.'));
       }
 
@@ -209,34 +239,39 @@ export default function UnitCodeGenerationPage() {
           ? out.items
           : null;
 
-      if (!responseItems) {
+      if (out?.success !== true || !responseItems || responseItems.length === 0) {
         throw new Error('Unit code generation failed. Invalid response format.');
       }
 
       const nextItems: GeneratedUnit[] = responseItems.map((item: any, index: number) => {
         const codeMode = (item?.code_mode === 'PIC' ? 'PIC' : 'GS1') as 'GS1' | 'PIC';
         return {
-          id: `${selected.id}-${Date.now()}-${index}`,
+          id: `${selected?.id || attempt.requestId}-${Date.now()}-${index}`,
           serial: String(item?.serial ?? ''),
           payload: String(item?.payload ?? item?.gs1 ?? ''),
           codeMode,
           codeType,
-          skuCode: selected.sku_code,
-          gtin: selected.gtin,
-          batch: selected.batch,
-          expiry: selected.expiry,
+          skuCode: selected?.sku_code || '',
+          gtin: selected?.gtin || null,
+          batch: selected?.batch || '',
+          expiry: selected?.expiry || '',
         };
       });
 
+      clearUnitGenerationAttempt(window.localStorage);
       pendingRequest.current = null;
+      setActiveRequestId(null);
+      setAttemptStatus('idle');
       setGenerated((prev) => [...prev, ...nextItems]);
       setSuccess(
-        `Generated ${nextItems.length} unit code(s) successfully${out?.data?.batch_no ? ` in batch ${out.data.batch_no}` : ''} using ${selected.gtin ? 'GS1' : 'PIC'} mode from SKU Master.`
+        `Generated ${nextItems.length} unit code(s) successfully${out?.data?.batch_no ? ` in batch ${out.data.batch_no}` : ''} using ${selected?.gtin ? 'GS1' : 'PIC'} mode from SKU Master. Request ID: ${attempt.requestId}.`
       );
     } catch (err: any) {
+      setAttemptStatus((current) => current === 'processing' ? 'reconciliation' : current);
       setError(err?.message || 'Unable to generate unit codes right now. Please retry.');
     } finally {
       setGenerating(false);
+      inFlight.current = false;
     }
   }
 
@@ -311,8 +346,14 @@ export default function UnitCodeGenerationPage() {
       {error && (
         <Alert variant="destructive">
           <AlertCircle className="h-4 w-4" />
-          <AlertDescription>{error}</AlertDescription>
+          <AlertDescription>{error}{activeRequestId && <span className="mt-1 block font-mono text-xs">Request ID: {activeRequestId}</span>}</AlertDescription>
         </Alert>
+      )}
+
+      {activeRequestId && (
+        <UnitGenerationRecovery requestId={activeRequestId} status={attemptStatus} generating={generating}
+          onCopy={() => void navigator.clipboard.writeText(activeRequestId)}
+          onRetry={() => void handleGenerate(true)} />
       )}
 
       {success && (
@@ -333,7 +374,7 @@ export default function UnitCodeGenerationPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <Label htmlFor="unit-sku-master">SKU Master *</Label>
-                  <Select value={selectedId} onValueChange={setSelectedId} disabled={loadingMaster || items.length === 0}>
+                  <Select value={selectedId} onValueChange={setSelectedId} disabled={loadingMaster || items.length === 0 || !!activeRequestId}>
                     <SelectTrigger id="unit-sku-master">
                       <SelectValue placeholder={loadingMaster ? 'Loading SKU Master...' : 'Select SKU Master'} />
                     </SelectTrigger>
@@ -355,6 +396,7 @@ export default function UnitCodeGenerationPage() {
                     min="1"
                     max={MAX_CODES_PER_ROW}
                     value={quantity}
+                    disabled={!!activeRequestId}
                     onChange={(e) => setQuantity(parseInt(e.target.value, 10) || 1)}
                   />
                   <p className={`text-xs mt-1 ${singleLimitError ? 'text-red-600' : 'text-gray-500'}`}>
@@ -364,7 +406,7 @@ export default function UnitCodeGenerationPage() {
 
                 <div>
                   <Label htmlFor="unit-code-type">Code Type *</Label>
-                  <Select value={codeType} onValueChange={(value) => setCodeType(normalizeLabelCodeType(value))}>
+                  <Select value={codeType} onValueChange={(value) => setCodeType(normalizeLabelCodeType(value))} disabled={!!activeRequestId}>
                     <SelectTrigger id="unit-code-type">
                       <SelectValue />
                     </SelectTrigger>
@@ -379,12 +421,12 @@ export default function UnitCodeGenerationPage() {
                 </div>
                 <div>
                   <Label htmlFor="compliance-profile">Compliance profile</Label>
-                  <Select value={complianceProfile} onValueChange={(value: 'universal' | 'kenya') => setComplianceProfile(value)}>
+                  <Select value={complianceProfile} onValueChange={(value: 'universal' | 'kenya') => setComplianceProfile(value)} disabled={!!activeRequestId}>
                     <SelectTrigger id="compliance-profile"><SelectValue /></SelectTrigger>
                     <SelectContent><SelectItem value="universal">Universal GS1</SelectItem><SelectItem value="kenya">Kenya configurable profile</SelectItem></SelectContent>
                   </Select>
                 </div>
-                {complianceProfile === 'kenya' && <div><Label htmlFor="kenya-reg">Kenya product registration identifier *</Label><Input id="kenya-reg" value={productRegistration} onChange={(event) => setProductRegistration(event.target.value)} maxLength={80} placeholder="Enter approved product registration ID" /></div>}
+                {complianceProfile === 'kenya' && <div><Label htmlFor="kenya-reg">Kenya product registration identifier *</Label><Input id="kenya-reg" value={productRegistration} disabled={!!activeRequestId} onChange={(event) => setProductRegistration(event.target.value)} maxLength={80} placeholder="Enter approved product registration ID" /></div>}
               </div>
 
               {selected ? (
@@ -416,6 +458,7 @@ export default function UnitCodeGenerationPage() {
                       type="checkbox"
                       checked={complianceAck}
                       onChange={(e) => setComplianceAck(e.target.checked)}
+                      disabled={!!activeRequestId}
                       className="mt-1"
                     />
                     <span>I confirm I understand and accept the compliance responsibility for generated Unit codes.</span>
@@ -425,8 +468,8 @@ export default function UnitCodeGenerationPage() {
 
               <Button
                 type="button"
-                onClick={handleGenerate}
-                disabled={!canGenerate || generating || !selected || !complianceAck || !!singleLimitError}
+                onClick={() => void handleGenerate(false)}
+                disabled={!!activeRequestId || !canGenerate || generating || !selected || !complianceAck || !!singleLimitError}
                 className="w-full bg-blue-600 hover:bg-blue-700"
               >
                 {generating ? 'Generating...' : 'Generate Unit Codes'}
