@@ -53,6 +53,7 @@ export function generationOperation(endpoint: Endpoint, generate: (req: Request)
           return reply('IDEMPOTENCY_CONFLICT', 'Request ID was already used for another operation', 409, key);
         }
         if (row.state === 'completed') return NextResponse.json(withRequestId(row.response_json, key), { status: row.response_status });
+        if (row.state === 'failed' && endpoint === 'unit_create') return reply('REQUEST_ALREADY_FAILED', 'This request already failed. Start a new generation request.', 409, key);
         if (endpoint !== 'unit_create') return reply('OPERATION_IN_PROGRESS', 'Request is processing; retry with the same request ID', 409, key);
         const leaseTime = Date.parse(row.lease_at || row.created_at);
         if (row.state === 'processing' && (!Number.isFinite(leaseTime) || Date.now() - leaseTime < STALE_CLAIM_MS)) {
@@ -95,7 +96,7 @@ export function generationOperation(endpoint: Endpoint, generate: (req: Request)
             const failed = await db.from('generation_operations').update({ state: 'failed' })
               .eq('id', operationId).eq('company_id', companyId).eq('state', 'processing').eq('lease_at', claimedAt)
               .select('id').maybeSingle();
-            if (!failed.error && failed.data) return reply('OPERATION_RETRYABLE', 'No labels or quota were committed; retry with the same request ID', 503, key);
+            if (!failed.error && failed.data) return reply('GENERATION_FAILED', 'No labels or quota were committed. Start a new generation request.', 503, key);
             return reply('OPERATION_RECONCILIATION_REQUIRED', 'Request outcome requires reconciliation; retain this request ID', 503, key);
           } else {
             return reply('OPERATION_RECONCILIATION_REQUIRED', 'Request outcome requires reconciliation; retain this request ID', 503, key);
@@ -106,6 +107,15 @@ export function generationOperation(endpoint: Endpoint, generate: (req: Request)
       }
       let payload = withRequestId(await response.clone().json(), key);
       let status = response.status;
+      if (status >= 400 && status < 500) {
+        const failed = await db.from('generation_operations').update({ state: 'failed' })
+          .eq('id', operationId).eq('company_id', companyId).eq('state', 'processing').eq('lease_at', claimedAt)
+          .select('id').maybeSingle();
+        if (failed.error || !failed.data) {
+          return reply('OPERATION_RECONCILIATION_REQUIRED', 'The failed request could not be recorded yet; retain this request ID until the outcome is confirmed', 503, key);
+        }
+        return NextResponse.json(payload, { status });
+      }
       if (endpoint === 'unit_create' && response.status >= 500) {
         const evidence = await reconcileUnitAttempt(db, companyId, user.id, key, hash, quantity);
         if (evidence.kind === 'retry') {

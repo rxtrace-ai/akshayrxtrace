@@ -64,6 +64,14 @@ describe('generation operation claims', () => {
     await post(request('request-b'));
     expect(generate).toHaveBeenCalledTimes(2);
   });
+  it('marks ordinary client failures failed for audit and does not complete or replay them', async () => {
+    const generate = vi.fn(async () => Response.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid GTIN' } }, { status: 400 }));
+    const post = generationOperation('unit_create', generate);
+    const response = await post(request());
+    expect(response.status).toBe(400);
+    expect(rows.get('company-a:request-1').state).toBe('failed');
+    expect(rows.get('company-a:request-1').response_json).toBeUndefined();
+  });
   it('allows only one concurrent worker for a duplicate request', async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -101,18 +109,19 @@ describe('generation operation claims', () => {
     expect((await next(request('request-2'))).status).toBe(409);
     expect(success).toHaveBeenCalledTimes(1);
   });
-  it('retries a confirmed side-effect-free failure with the same ID', async () => {
+  it('keeps a confirmed side-effect-free failure terminal and requires a fresh ID', async () => {
     const generate = vi.fn().mockResolvedValueOnce(Response.json({ success: false }, { status: 500 }))
       .mockResolvedValueOnce(Response.json({ success: true, items: [{ serial: 'one' }] }));
     const post = generationOperation('unit_create', generate);
     expect((await post(request())).status).toBe(500);
-    const replay = await post(request());
-    expect(replay.status).toBe(200);
-    expect(generate).toHaveBeenCalledTimes(2);
-    expect((await post(request())).status).toBe(200);
+    const retry = await post(request());
+    expect(retry.status).toBe(409);
+    expect((await retry.json()).error.code).toBe('REQUEST_ALREADY_FAILED');
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect((await post(request('request-2'))).status).toBe(200);
     expect(generate).toHaveBeenCalledTimes(2);
   });
-  it('retries the live failed request with its original ID and JSON payload', async () => {
+  it('does not reuse a failed request ID after a verified no-side-effect result', async () => {
     const key = '875d16c6-87d6-4c70-960f-ef5e1fdc694d';
     const body = { request_id: key, unit_sku_master_id: 'sku-1', quantity: 1, code_type: 'DATAMATRIX', compliance_ack: true, compliance_profile: 'universal' };
     rows.set(`company-a:${key}`, {
@@ -129,11 +138,9 @@ describe('generation operation claims', () => {
     });
     const post = generationOperation('unit_create', generate);
     const first = await post(request(key, body));
-    expect(first.status).toBe(200);
-    expect((await first.json()).request_id).toBe(key);
-    expect(rows.get(`company-a:${key}`).state).toBe('completed');
-    expect((await post(request(key, body))).status).toBe(200);
-    expect(generate).toHaveBeenCalledTimes(1);
+    expect(first.status).toBe(409);
+    expect((await first.json()).error.code).toBe('REQUEST_ALREADY_FAILED');
+    expect(generate).not.toHaveBeenCalled();
   });
   it('returns the committed label result when the generator reports a late server error', async () => {
     mocks.reconcile.mockResolvedValue({ kind: 'complete', status: 200, payload: { success: true, items: [{ serial: 'committed' }] } });

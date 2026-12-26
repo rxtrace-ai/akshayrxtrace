@@ -5,7 +5,7 @@ import Papa from 'papaparse';
 import Link from 'next/link';
 import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
 import { UnitGenerationRecovery } from '@/components/codeGeneration/UnitGenerationRecovery';
-import { clearUnitGenerationAttempt, createUnitGenerationAttempt, readUnitGenerationAttempt, type UnitGenerationAttempt } from '@/lib/codeGeneration/browserAttempt';
+import { clearUnitGenerationAttempt, createUnitGenerationAttempt, markUnitGenerationAttemptUncertain, readUnitGenerationAttempt, type UnitGenerationAttempt } from '@/lib/codeGeneration/browserAttempt';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -52,7 +52,7 @@ function getApiErrorMessage(payload: any, fallback: string) {
   const code = payload?.error?.code;
   if (code === 'OPERATION_IN_PROGRESS') return 'This request is already processing. Keep the same request ID and retry after the status changes.';
   if (code === 'OPERATION_RECONCILIATION_REQUIRED') return 'The request outcome is being reconciled. Retry with the same request ID; do not start a new generation.';
-  if (code === 'OPERATION_RETRYABLE') return 'No labels or quota were committed. Retry with the same request ID.';
+  if (code === 'OPERATION_RETRYABLE' || code === 'GENERATION_FAILED' || code === 'REQUEST_ALREADY_FAILED') return 'This generation did not complete. Start a new request to try again.';
   if (code === 'OPERATION_UNAVAILABLE') return 'The request could not be claimed. Retry the same action with its existing request ID.';
   if (payload?.error && typeof payload.error === 'object' && typeof payload.error.message === 'string') {
     return payload.error.message;
@@ -127,17 +127,14 @@ export default function UnitCodeGenerationPage() {
   useEffect(() => {
     const saved = readUnitGenerationAttempt(window.localStorage);
     if (!saved) return;
+    if (saved.outcome !== 'uncertain') {
+      clearUnitGenerationAttempt(window.localStorage);
+      return;
+    }
     pendingRequest.current = saved;
     setActiveRequestId(saved.requestId);
     setAttemptStatus('reconciliation');
-    setError('A previous generation request needs reconciliation. Retry with the same Request ID.');
-    const body = JSON.parse(saved.body);
-    setSelectedId(body.unit_sku_master_id);
-    setQuantity(body.quantity);
-    setCodeType(normalizeLabelCodeType(body.code_type));
-    setComplianceProfile(body.compliance_profile === 'kenya' ? 'kenya' : 'universal');
-    setProductRegistration(body.product_registration || '');
-    setComplianceAck(Boolean(body.compliance_ack));
+    setError('A previous request did not return a confirmed result. You can edit the form and resolve the saved request separately.');
   }, []);
 
   useEffect(() => {
@@ -198,10 +195,6 @@ export default function UnitCodeGenerationPage() {
     setError(null);
     setSuccess(null);
 
-    if (!retry && activeRequestId) {
-      setError('Resolve the pending request before starting another generation.');
-      return;
-    }
     if (!retry && !canGenerate) {
       setError(generationBlockMessage);
       return;
@@ -222,11 +215,24 @@ export default function UnitCodeGenerationPage() {
       setError(singleLimitError);
       return;
     }
+    if (!retry && selected) {
+      if (complianceProfile !== 'universal' && (!selected.gtin || !selected.batch)) {
+        setError('This compliance profile requires a valid GTIN and linked batch.');
+        return;
+      }
+      if (selected.gtin && !validateGTIN(selected.gtin).valid) {
+        setError(validateGTIN(selected.gtin).error || 'Enter a valid numeric GS1 GTIN before generation.');
+        return;
+      }
+    }
+    if (!retry && pendingRequest.current) {
+      setError('A previous request has an uncertain result. Resolve that exact request before submitting another generation. Your form remains editable.');
+      return;
+    }
 
     try {
       inFlight.current = true;
       setGenerating(true);
-      setAttemptStatus('processing');
       const input = {
         unit_sku_master_id: selected?.id || '',
         quantity,
@@ -239,21 +245,39 @@ export default function UnitCodeGenerationPage() {
         ? pendingRequest.current || readUnitGenerationAttempt(window.localStorage)
         : createUnitGenerationAttempt(window.localStorage, input, createIdempotencyKey);
       if (!attempt) throw new Error('The saved request is unavailable. Contact support with the displayed Request ID.');
-      pendingRequest.current = attempt;
-      setActiveRequestId(attempt.requestId);
+      const trackedAttempt = retry ? attempt : markUnitGenerationAttemptUncertain(window.localStorage, attempt);
+      pendingRequest.current = trackedAttempt;
+      if (!retry) {
+        setActiveRequestId(trackedAttempt.requestId);
+        setAttemptStatus('processing');
+      }
       const res = await fetch('/api/unit/create', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Idempotency-Key': attempt.requestId,
+          'Idempotency-Key': trackedAttempt.requestId,
         },
-        body: attempt.body,
+        body: trackedAttempt.body,
       });
 
-      const out = await res.json().catch(() => ({}));
+      const parsed = await res.json().catch(() => null);
+      const out = parsed || {};
       if (!res.ok) {
-        setAttemptStatus(out?.error?.code?.startsWith('OPERATION_') ? 'reconciliation' : 'failed');
-        throw new Error(getApiErrorMessage(out, 'Unable to generate unit codes right now. Please retry.'));
+        const uncertain = ['OPERATION_IN_PROGRESS', 'OPERATION_RECONCILIATION_REQUIRED', 'OPERATION_UNAVAILABLE'].includes(out?.error?.code)
+          || (res.status >= 500 && parsed === null);
+        if (uncertain) {
+          const saved = markUnitGenerationAttemptUncertain(window.localStorage, trackedAttempt);
+          pendingRequest.current = saved;
+          setActiveRequestId(saved.requestId);
+          setAttemptStatus('reconciliation');
+        } else {
+          clearUnitGenerationAttempt(window.localStorage);
+          pendingRequest.current = null;
+          setActiveRequestId(null);
+          setAttemptStatus('failed');
+        }
+        setError(getApiErrorMessage(out, 'Unable to generate unit codes right now. Please try again.'));
+        return;
       }
 
       const responseItems = Array.isArray(out?.data?.items)
@@ -263,6 +287,10 @@ export default function UnitCodeGenerationPage() {
           : null;
 
       if (out?.success !== true || !responseItems || responseItems.length === 0) {
+        const saved = markUnitGenerationAttemptUncertain(window.localStorage, trackedAttempt);
+        pendingRequest.current = saved;
+        setActiveRequestId(saved.requestId);
+        setAttemptStatus('reconciliation');
         throw new Error('Unit code generation failed. Invalid response format.');
       }
 
@@ -290,7 +318,19 @@ export default function UnitCodeGenerationPage() {
         `Generated ${nextItems.length} unit code(s) successfully${out?.data?.batch_no ? ` in batch ${out.data.batch_no}` : ''} using ${selected?.gtin ? 'GS1' : 'PIC'} mode from SKU Master. Request ID: ${attempt.requestId}.`
       );
     } catch (err: any) {
-      setAttemptStatus((current) => current === 'processing' ? 'reconciliation' : current);
+      const saved = retry
+        ? pendingRequest.current || readUnitGenerationAttempt(window.localStorage)
+        : readUnitGenerationAttempt(window.localStorage);
+      if (saved) {
+        const uncertain = markUnitGenerationAttemptUncertain(window.localStorage, saved);
+        pendingRequest.current = uncertain;
+        setActiveRequestId(uncertain.requestId);
+        setAttemptStatus('reconciliation');
+      } else {
+        pendingRequest.current = null;
+        setActiveRequestId(null);
+        setAttemptStatus('failed');
+      }
       setError(err?.message || 'Unable to generate unit codes right now. Please retry.');
     } finally {
       setGenerating(false);
@@ -397,7 +437,7 @@ export default function UnitCodeGenerationPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <Label htmlFor="unit-sku-master">SKU Master *</Label>
-                  <Select value={selectedSkuCode} onValueChange={(value) => { setSkuCodeSelection(value); setSelectedId(''); }} disabled={loadingMaster || items.length === 0 || !!activeRequestId}>
+                  <Select value={selectedSkuCode} onValueChange={(value) => { setSkuCodeSelection(value); setSelectedId(''); }} disabled={loadingMaster || items.length === 0}>
                     <SelectTrigger id="unit-sku-master">
                       <SelectValue placeholder={loadingMaster ? 'Loading SKU Master...' : 'Select SKU Master'} />
                     </SelectTrigger>
@@ -414,7 +454,7 @@ export default function UnitCodeGenerationPage() {
 
                 <div>
                   <Label htmlFor="unit-batch">Batch *</Label>
-                  <Select value={selectedId} onValueChange={setSelectedId} disabled={loadingMaster || !selectedSkuCode || !!activeRequestId}>
+                  <Select value={selectedId} onValueChange={setSelectedId} disabled={loadingMaster || !selectedSkuCode}>
                     <SelectTrigger id="unit-batch"><SelectValue placeholder={!selectedSkuCode ? 'Select a SKU first' : 'Select batch'} /></SelectTrigger>
                     <SelectContent>
                       {batchChoices.map((item) => <SelectItem key={item.id} value={item.id}>{item.batch} | Expiry: {item.expiry}</SelectItem>)}
@@ -430,7 +470,6 @@ export default function UnitCodeGenerationPage() {
                     min="1"
                     max={MAX_CODES_PER_ROW}
                     value={quantity}
-                    disabled={!!activeRequestId}
                     onChange={(e) => setQuantity(parseInt(e.target.value, 10) || 1)}
                   />
                   <p className={`text-xs mt-1 ${singleLimitError ? 'text-red-600' : 'text-gray-500'}`}>
@@ -440,7 +479,7 @@ export default function UnitCodeGenerationPage() {
 
                 <div>
                   <Label htmlFor="unit-code-type">Code Type *</Label>
-                  <Select value={codeType} onValueChange={(value) => setCodeType(normalizeLabelCodeType(value))} disabled={!!activeRequestId}>
+                  <Select value={codeType} onValueChange={(value) => setCodeType(normalizeLabelCodeType(value))}>
                     <SelectTrigger id="unit-code-type">
                       <SelectValue />
                     </SelectTrigger>
@@ -455,12 +494,12 @@ export default function UnitCodeGenerationPage() {
                 </div>
                 <div>
                   <Label htmlFor="compliance-profile">Compliance profile</Label>
-                  <Select value={complianceProfile} onValueChange={(value: 'universal' | 'kenya') => handleProfileChange(value)} disabled={!!activeRequestId}>
+                  <Select value={complianceProfile} onValueChange={(value: 'universal' | 'kenya') => handleProfileChange(value)}>
                     <SelectTrigger id="compliance-profile"><SelectValue /></SelectTrigger>
                     <SelectContent><SelectItem value="universal">Universal GS1</SelectItem><SelectItem value="kenya">Kenya configurable profile</SelectItem></SelectContent>
                   </Select>
                 </div>
-                {complianceProfile === 'kenya' && <div><Label htmlFor="kenya-reg">Kenya product registration identifier *</Label><Input id="kenya-reg" value={productRegistration} disabled={!!activeRequestId} onChange={(event) => setProductRegistration(event.target.value)} maxLength={80} placeholder="Enter approved product registration ID" /></div>}
+                {complianceProfile === 'kenya' && <div><Label htmlFor="kenya-reg">Kenya product registration identifier *</Label><Input id="kenya-reg" value={productRegistration} onChange={(event) => setProductRegistration(event.target.value)} maxLength={80} placeholder="Enter approved product registration ID" /></div>}
               </div>
 
               {selected ? (
@@ -492,7 +531,6 @@ export default function UnitCodeGenerationPage() {
                       type="checkbox"
                       checked={complianceAck}
                       onChange={(e) => setComplianceAck(e.target.checked)}
-                      disabled={!!activeRequestId}
                       className="mt-1"
                     />
                     <span>I confirm I understand and accept the compliance responsibility for generated Unit codes.</span>
@@ -503,7 +541,7 @@ export default function UnitCodeGenerationPage() {
               <Button
                 type="button"
                 onClick={() => void handleGenerate(false)}
-                disabled={!!activeRequestId || !canGenerate || generating || !selected || !complianceAck || !!singleLimitError}
+                disabled={!canGenerate || generating || !selected || !complianceAck || !!singleLimitError}
                 className="w-full bg-blue-600 hover:bg-blue-700"
               >
                 {generating ? 'Generating...' : 'Generate Unit Codes'}

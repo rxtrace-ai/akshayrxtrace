@@ -1,4 +1,4 @@
-export type UnitGenerationAttempt = { requestId: string; body: string; createdAt: string };
+export type UnitGenerationAttempt = { requestId: string; body: string; createdAt: string; outcome?: 'pending' | 'uncertain' };
 
 export const UNIT_GENERATION_ATTEMPT_KEY = 'rxtrace:unit-generation:pending:v1';
 
@@ -19,12 +19,16 @@ export function createUnitGenerationAttempt(
   body: Record<string, unknown>,
   newId: () => string
 ): UnitGenerationAttempt {
-  const pending = readUnitGenerationAttempt(storage);
-  if (pending) return pending;
   const requestId = newId();
-  const attempt = { requestId, body: JSON.stringify({ ...body, request_id: requestId }), createdAt: new Date().toISOString() };
+  const attempt: UnitGenerationAttempt = { requestId, body: JSON.stringify({ ...body, request_id: requestId }), createdAt: new Date().toISOString(), outcome: 'pending' };
   storage.setItem(UNIT_GENERATION_ATTEMPT_KEY, JSON.stringify(attempt));
   return attempt;
+}
+
+export function markUnitGenerationAttemptUncertain(storage: Pick<Storage, 'getItem' | 'setItem'>, attempt: UnitGenerationAttempt) {
+  const uncertain = { ...attempt, outcome: 'uncertain' as const };
+  storage.setItem(UNIT_GENERATION_ATTEMPT_KEY, JSON.stringify(uncertain));
+  return uncertain;
 }
 
 export function clearUnitGenerationAttempt(storage: Pick<Storage, 'removeItem'>) {
