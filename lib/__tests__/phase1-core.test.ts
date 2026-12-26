@@ -5,8 +5,17 @@ import { createTrustTagsAggregationPayload, mockTrustTagsResponse } from '@/lib/
 import { validateAggregationScans } from '@/lib/aggregation/scanSession';
 import { serializeUnitCodesCsv } from '@/lib/serialization/csv';
 import { parsePayload } from '@/lib/parsePayload';
+import { validateGTIN } from '@/lib/gs1/gtin';
 
 describe('Phase 1 serialization and adapters', () => {
+  it('accepts only numeric GS1 GTIN lengths with a valid check digit', () => {
+    for (const gtin of ['96385074', '036000291452', '4006381333931', '00036000291452']) {
+      expect(validateGTIN(gtin).valid).toBe(true);
+    }
+    for (const gtin of ['123456789', '12345678901', '1234567890123X', ' 4006381333931 ']) {
+      expect(validateGTIN(gtin).valid).toBe(false);
+    }
+  });
   it('builds fixed AIs before variable fields and terminates AI 10', () => {
     const payload = buildUniversalGs1({ gtin: '12345678901231', batch: 'B1', serial: 'S1', mfd: '2026-01-02', expiry: '2027-02-03' });
     expect(payload).toBe(`0112345678901231112601021727020310B1${GS}21S1`);

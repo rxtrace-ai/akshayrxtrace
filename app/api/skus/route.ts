@@ -73,7 +73,18 @@ export async function GET(req: Request) {
       return apiJson({ error: error.message }, { status: 400 });
     }
 
-    return apiJson({ company_id: auth.companyId, items: data ?? [] });
+    const rows = data ?? [];
+    const skuCodes = [...new Set(rows.map((row) => row.sku_code).filter(Boolean))];
+    const { data: skuNames, error: skuNamesError } = skuCodes.length
+      ? await supabaseAdmin.from("skus").select("sku_code, sku_name")
+          .eq("company_id", auth.companyId).is("deleted_at", null).in("sku_code", skuCodes)
+      : { data: [], error: null };
+    if (skuNamesError) return apiJson({ error: skuNamesError.message }, { status: 400 });
+    const names = new Map((skuNames ?? []).map((row) => [row.sku_code, row.sku_name]));
+    return apiJson({ company_id: auth.companyId, items: rows.map((row) => ({
+      ...row,
+      sku_name: names.get(row.sku_code) || row.sku_code,
+    })) });
   }
 
   const { data, error } = await supabaseAdmin

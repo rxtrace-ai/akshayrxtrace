@@ -19,10 +19,12 @@ import { useSubscriptionSummary } from '@/lib/hooks/useSubscriptionSummary';
 import { exportLabels as exportLabelsUtil, LabelData } from '@/lib/labelExporter';
 import { LABEL_CODE_TYPE_OPTIONS, normalizeLabelCodeType, type LabelCodeType } from '@/lib/labelCodeType';
 import { serializeUnitCodesCsv } from '@/lib/serialization/csv';
+import { validateGTIN } from '@/lib/gs1/gtin';
 
 type UnitSkuMaster = {
   id: string;
   sku_code: string;
+  sku_name?: string;
   gtin: string | null;
   batch: string;
   expiry: string;
@@ -109,6 +111,7 @@ export default function UnitCodeGenerationPage() {
 
   const [items, setItems] = useState<UnitSkuMaster[]>([]);
   const [selectedId, setSelectedId] = useState('');
+  const [skuCodeSelection, setSkuCodeSelection] = useState('');
   const [quantity, setQuantity] = useState(1);
   const [codeType, setCodeType] = useState<LabelCodeType>('DATAMATRIX');
   const [complianceProfile, setComplianceProfile] = useState<'universal' | 'kenya'>('universal');
@@ -138,31 +141,50 @@ export default function UnitCodeGenerationPage() {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
     (async () => {
       setLoadingMaster(true);
       try {
-        const res = await fetch('/api/skus?scope=unit_master', { cache: 'no-store' });
+        const res = await fetch(`/api/skus?scope=unit_master${complianceProfile === 'kenya' ? '&gtin_only=true' : ''}`, { cache: 'no-store', signal: controller.signal });
         const out = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(getApiErrorMessage(out, 'Failed to load SKU Master'));
         }
         const nextItems = Array.isArray(out?.items) ? (out.items as UnitSkuMaster[]) : [];
-        setItems(nextItems);
-        if (nextItems.length > 0) {
-          setSelectedId((prev) => prev || nextItems[0].id);
-        }
+        setItems(complianceProfile === 'kenya'
+          ? nextItems.filter((item) => item.gtin && validateGTIN(item.gtin).valid)
+          : nextItems);
       } catch (err: any) {
-        setError(err?.message || 'Failed to load SKU Master');
+        if (err?.name !== 'AbortError') setError(err?.message || 'Failed to load SKU Master');
       } finally {
-        setLoadingMaster(false);
+        if (!controller.signal.aborted) setLoadingMaster(false);
       }
     })();
-  }, []);
+    return () => controller.abort();
+  }, [complianceProfile]);
 
   const selected = useMemo(
     () => items.find((item) => item.id === selectedId) || null,
     [items, selectedId]
   );
+  const skuChoices = useMemo(() => [...new Set(items.map((item) => item.sku_code))], [items]);
+  const selectedSkuCode = selected?.sku_code || skuCodeSelection;
+  const batchChoices = useMemo(
+    () => items.filter((item) => item.sku_code === selectedSkuCode),
+    [items, selectedSkuCode]
+  );
+
+  function handleProfileChange(value: 'universal' | 'kenya') {
+    if (value === complianceProfile) return;
+    setSelectedId('');
+    setSkuCodeSelection('');
+    setItems([]);
+    setProductRegistration('');
+    setComplianceAck(false);
+    setError(null);
+    setSuccess(null);
+    setComplianceProfile(value);
+  }
 
   const singleLimitError =
     quantity > MAX_CODES_PER_ROW
@@ -375,16 +397,27 @@ export default function UnitCodeGenerationPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <Label htmlFor="unit-sku-master">SKU Master *</Label>
-                  <Select value={selectedId} onValueChange={setSelectedId} disabled={loadingMaster || items.length === 0 || !!activeRequestId}>
+                  <Select value={selectedSkuCode} onValueChange={(value) => { setSkuCodeSelection(value); setSelectedId(''); }} disabled={loadingMaster || items.length === 0 || !!activeRequestId}>
                     <SelectTrigger id="unit-sku-master">
                       <SelectValue placeholder={loadingMaster ? 'Loading SKU Master...' : 'Select SKU Master'} />
                     </SelectTrigger>
                     <SelectContent>
-                      {items.map((item) => (
-                        <SelectItem key={item.id} value={item.id}>
-                          {item.sku_code} | {item.batch} | {item.expiry}
+                      {skuChoices.map((skuCode) => {
+                        const item = items.find((row) => row.sku_code === skuCode)!;
+                        return <SelectItem key={skuCode} value={skuCode}>
+                          {item.sku_name || item.sku_code} ({item.sku_code})
                         </SelectItem>
-                      ))}
+                      })}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div>
+                  <Label htmlFor="unit-batch">Batch *</Label>
+                  <Select value={selectedId} onValueChange={setSelectedId} disabled={loadingMaster || !selectedSkuCode || !!activeRequestId}>
+                    <SelectTrigger id="unit-batch"><SelectValue placeholder={!selectedSkuCode ? 'Select a SKU first' : 'Select batch'} /></SelectTrigger>
+                    <SelectContent>
+                      {batchChoices.map((item) => <SelectItem key={item.id} value={item.id}>{item.batch} | Expiry: {item.expiry}</SelectItem>)}
                     </SelectContent>
                   </Select>
                 </div>
@@ -422,7 +455,7 @@ export default function UnitCodeGenerationPage() {
                 </div>
                 <div>
                   <Label htmlFor="compliance-profile">Compliance profile</Label>
-                  <Select value={complianceProfile} onValueChange={(value: 'universal' | 'kenya') => setComplianceProfile(value)} disabled={!!activeRequestId}>
+                  <Select value={complianceProfile} onValueChange={(value: 'universal' | 'kenya') => handleProfileChange(value)} disabled={!!activeRequestId}>
                     <SelectTrigger id="compliance-profile"><SelectValue /></SelectTrigger>
                     <SelectContent><SelectItem value="universal">Universal GS1</SelectItem><SelectItem value="kenya">Kenya configurable profile</SelectItem></SelectContent>
                   </Select>
@@ -434,7 +467,7 @@ export default function UnitCodeGenerationPage() {
                 <div className="p-4 bg-gray-50 border border-gray-200 rounded-lg">
                   <h3 className="text-sm font-semibold text-gray-900 mb-3">Selected SKU Master Values</h3>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
-                    <div><span className="text-gray-500">SKU Code:</span> <span className="font-medium text-gray-900">{selected.sku_code}</span></div>
+                    <div><span className="text-gray-500">SKU:</span> <span className="font-medium text-gray-900">{selected.sku_name || selected.sku_code} ({selected.sku_code})</span></div>
                     <div><span className="text-gray-500">Mode:</span> <span className="font-medium text-gray-900">{selected.gtin ? 'GS1' : 'PIC'}</span></div>
                     <div><span className="text-gray-500">GTIN:</span> <span className="font-mono text-gray-900">{selected.gtin || 'Not present'}</span></div>
                     <div><span className="text-gray-500">Batch:</span> <span className="font-medium text-gray-900">{selected.batch}</span></div>

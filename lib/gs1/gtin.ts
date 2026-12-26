@@ -26,12 +26,14 @@ export type GTINValidationResult = {
  * Does NOT validate check digit - use validateGTIN() for that.
  */
 export function normalizeGTIN(input: string): string {
-  // Remove all non-digit characters
-  const digits = input.replace(/\D/g, '');
+  const digits = input;
+
+  if (!/^\d+$/.test(digits)) {
+    throw new Error('GTIN must contain numeric digits only.');
+  }
   
-  // Validate length
-  if (digits.length < 8 || digits.length > 14) {
-    throw new Error(`Invalid GTIN length: ${digits.length}. Must be 8-14 digits (GTIN-8, GTIN-12, GTIN-13, or GTIN-14).`);
+  if (![8, 12, 13, 14].includes(digits.length)) {
+    throw new Error(`Invalid GTIN length: ${digits.length}. Must be GTIN-8, GTIN-12, GTIN-13, or GTIN-14.`);
   }
   
   // Left-pad to 14 digits (NEVER strip leading zeros)
