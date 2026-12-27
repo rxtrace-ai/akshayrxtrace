@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { phase1Context } from '@/lib/phase1/auth';
+import { validatePrintSelection } from '@/lib/printCenter/selection';
 
 export async function GET(req: Request) {
   const { context, response } = await phase1Context();
@@ -8,7 +9,50 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const serial = url.searchParams.get('serial')?.trim();
   const generationBatchId = url.searchParams.get('generation_batch_id')?.trim();
+  const skuCode = url.searchParams.get('sku_code')?.trim().toUpperCase();
+  const productBatch = url.searchParams.get('batch')?.trim();
   const level = url.searchParams.get('level') || 'unit';
+  const requestedQuantity = Number(url.searchParams.get('quantity'));
+  if (skuCode || productBatch) {
+    if (!skuCode || !productBatch) return NextResponse.json({ error: 'SKU and batch are both required' }, { status: 400 });
+    if (!['unit', 'box', 'carton', 'pallet'].includes(level)) return NextResponse.json({ error: 'Invalid packaging level' }, { status: 400 });
+    if (!Number.isInteger(requestedQuantity) || requestedQuantity < 1 || requestedQuantity > 100000) return NextResponse.json({ error: 'Quantity must be between 1 and 100000' }, { status: 400 });
+    const admin = getSupabaseAdmin();
+    const { data: sku } = await admin.from('skus').select('id,sku_code,sku_name').eq('company_id', context.companyId).ilike('sku_code', skuCode).is('deleted_at', null).maybeSingle();
+    const { data: masters, error: masterError } = await admin.from('unit_sku_master').select('sku_code,gtin,batch,expiry').eq('company_id', context.companyId).ilike('sku_code', skuCode).ilike('batch', productBatch).is('deleted_at', null);
+    if (masterError) return NextResponse.json({ error: 'Unable to verify SKU and batch selection' }, { status: 500 });
+    if ((!sku && !masters?.length) || !masters?.length) return NextResponse.json({ error: 'Selected batch does not belong to this SKU' }, { status: 400 });
+    const { data: generations, error: generationError } = await admin.from('code_generation_batches')
+      .select('id,generation_family,symbol_type,sku_code_snapshot,product_batch_snapshot')
+      .eq('company_id', context.companyId).ilike('sku_code_snapshot', skuCode).ilike('product_batch_snapshot', productBatch);
+    if (generationError) return NextResponse.json({ error: 'Unable to resolve selected print batch' }, { status: 500 });
+    const acceptedGenerations = (generations || []).filter((row: any) => level === 'unit' ? row.generation_family === 'UNIT' : row.generation_family === 'SSCC');
+    const ids = acceptedGenerations.map((row: any) => row.id);
+    if (!ids.length) return NextResponse.json({ error: `No printable ${level} labels exist for this SKU and batch`, available_quantity: 0 }, { status: 404 });
+    const table = level === 'unit' ? 'labels_units' : level === 'box' ? 'boxes' : `${level}s`;
+    const columns = level === 'unit' ? 'id,serial,payload,gtin,batch,expiry,generation_batch_id' : 'id,sscc,sscc_with_ai,generation_batch_id';
+    const allItems: any[] = [];
+    for (let start = 0; start < ids.length; start += 500) {
+      const chunk = ids.slice(start, start + 500);
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await admin.from(table).select(columns).eq('company_id', context.companyId).in('generation_batch_id', chunk).order('id').range(from, from + 999);
+        if (error) return NextResponse.json({ error: 'Unable to load selected company print labels' }, { status: 500 });
+        allItems.push(...(data || []));
+        if (!data || data.length < 1000) break;
+        if (allItems.length > 100000) return NextResponse.json({ error: 'Print batch exceeds 100000 labels' }, { status: 413 });
+      }
+    }
+    const availableQuantity = allItems.length;
+    if (!availableQuantity) return NextResponse.json({ error: `No printable ${level} labels exist for this SKU and batch`, available_quantity: 0 }, { status: 404 });
+    const validation = validatePrintSelection({ companyId: context.companyId, skuCode, batch: productBatch, level, quantity: requestedQuantity, batches: [{ companyId: context.companyId, skuCode, batch: productBatch, availableByLevel: { unit: level === 'unit' ? availableQuantity : 0, box: level === 'box' ? availableQuantity : 0, carton: level === 'carton' ? availableQuantity : 0, pallet: level === 'pallet' ? availableQuantity : 0 } }] });
+    if (!validation.ok) return NextResponse.json({ error: validation.error, available_quantity: availableQuantity }, { status: 400 });
+    let items = allItems.slice(0, requestedQuantity);
+    if (level === 'unit') {
+      const symbolType = acceptedGenerations.find((row: any) => row.symbol_type === 'QR' || row.symbol_type === 'DATAMATRIX')?.symbol_type || 'DATAMATRIX';
+      items = items.map((item) => ({ ...item, code_type: symbolType, packaging_level: level }));
+    } else items = items.map((item) => ({ ...item, serial: item.sscc, payload: item.sscc_with_ai || `(00)${item.sscc}`, gtin: masters?.[0]?.gtin || null, batch: item.batch || productBatch, expiry: masters?.[0]?.expiry || null, code_type: 'DATAMATRIX', packaging_level: level }));
+    return NextResponse.json({ items, available_quantity: availableQuantity, quantity: items.length, selection: { sku_code: sku?.sku_code || masters?.[0]?.sku_code, sku_name: sku?.sku_name || sku?.sku_code || masters?.[0]?.sku_code, gtin: masters?.[0]?.gtin || null, batch: masters?.[0]?.batch, expiry: masters?.[0]?.expiry, packaging_level: level, generation_batch_ids: ids } });
+  }
   if (generationBatchId) {
     if (!['unit', 'box', 'carton', 'pallet'].includes(level)) return NextResponse.json({ error: 'Invalid packaging level' }, { status: 400 });
     const table = level === 'unit' ? 'labels_units' : level === 'box' ? 'boxes' : `${level}s`;

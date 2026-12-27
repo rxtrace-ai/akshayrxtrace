@@ -12,6 +12,7 @@ describe('Phase 3 print manifest lifecycle migration', () => {
       INSERT INTO companies VALUES ('00000000-0000-4000-8000-000000000501');
       INSERT INTO print_manifests(company_id,format,item_count) VALUES ('00000000-0000-4000-8000-000000000501','pdf',3);`);
     await db.exec(readFileSync('supabase/migrations/20270101010000_phase3_print_manifest_lifecycle.sql', 'utf8'));
+    await db.exec(readFileSync('supabase/migrations/20270102010000_phase3_print_manifest_selection_metadata.sql', 'utf8'));
   }, 30000);
   afterAll(async () => { await db?.close(); });
   it('adds forward-compatible statuses and supports audited idempotent print confirmation', async () => {
@@ -26,5 +27,14 @@ describe('Phase 3 print manifest lifecycle migration', () => {
     const count = await db.query<any>(`SELECT count(*)::int AS count FROM print_manifest_events`);
     expect(count.rows[0].count).toBe(1);
     await expect(db.query(`SELECT phase3_transition_print_manifest($1,$2,'damaged','print-req-2',$3,NULL,'2026-12-27T00:00:02Z')`, [company, id, actor])).rejects.toThrow(/INVALID_PRINT_TRANSITION/);
+  });
+  it('stores SKU, batch, packaging level and accepted quantity on a print manifest', async () => {
+    const company = '00000000-0000-4000-8000-000000000501';
+    const batchA = '00000000-0000-4000-8000-000000000511';
+    const batchB = '00000000-0000-4000-8000-000000000512';
+    const result = await db.query<any>(`INSERT INTO print_manifests(company_id,format,item_count,sku_code_snapshot,product_batch_snapshot,packaging_level,generation_batch_ids)
+      VALUES($1,'pdf',8,'RX-1','LOT-A','carton',ARRAY[$2::uuid,$3::uuid]) RETURNING sku_code_snapshot,product_batch_snapshot,packaging_level,item_count,generation_batch_ids`, [company, batchA, batchB]);
+    expect(result.rows[0]).toMatchObject({ sku_code_snapshot: 'RX-1', product_batch_snapshot: 'LOT-A', packaging_level: 'carton', item_count: 8 });
+    expect(result.rows[0].generation_batch_ids).toEqual([batchA, batchB]);
   });
 });
