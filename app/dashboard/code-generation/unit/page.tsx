@@ -43,6 +43,7 @@ type GeneratedUnit = {
   gtin: string | null;
   batch: string;
   expiry: string;
+  generationBatchId: string;
 };
 
 const MAX_CODES_PER_REQUEST = 1000;
@@ -306,6 +307,7 @@ export default function UnitCodeGenerationPage() {
           gtin: selected?.gtin || null,
           batch: selected?.batch || '',
           expiry: selected?.expiry || '',
+          generationBatchId: String(out?.data?.generation_batch_id || out?.generation_batch_id || ''),
         };
       });
 
@@ -363,6 +365,12 @@ export default function UnitCodeGenerationPage() {
     const anchor = document.createElement('a'); anchor.href = url; anchor.download = `unit_serials_${new Date().toISOString().slice(0, 10)}.csv`; anchor.click(); URL.revokeObjectURL(url);
     void fetch('/api/print/manifests', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ format: 'csv', item_count: generated.length }) });
   }
+
+  const latestGenerated = generated[generated.length - 1];
+  const latestBatchUnits = latestGenerated ? generated.filter((item) => item.generationBatchId === latestGenerated.generationBatchId) : [];
+  const printCenterHref = latestGenerated
+    ? `/dashboard/operations/print-center?sku_code=${encodeURIComponent(latestGenerated.skuCode)}&batch=${encodeURIComponent(latestGenerated.batch)}&level=unit&quantity=${latestBatchUnits.length}&generation_batch_id=${encodeURIComponent(latestGenerated.generationBatchId)}`
+    : '/dashboard/operations/print-center';
 
   async function handleExternalImport(file: File) {
     setImportStatus('Validating external serial file…');
@@ -606,7 +614,7 @@ export default function UnitCodeGenerationPage() {
             <CardContent className="grid grid-cols-2 gap-3">
               <Button type="button" variant="outline" className="border-gray-300" disabled={generated.length === 0} onClick={() => void handleExport('PDF')}>
                 <Download className="w-4 h-4 mr-2" />
-                PDF
+                Download PDF
               </Button>
               <Button type="button" variant="outline" className="border-gray-300" disabled={generated.length === 0} onClick={handleCsvExport}>CSV</Button>
               <Button type="button" variant="outline" className="border-gray-300" disabled={generated.length === 0} onClick={() => void handleExport('PNG')}>
@@ -619,9 +627,11 @@ export default function UnitCodeGenerationPage() {
               <Button type="button" variant="outline" className="border-gray-300" disabled={generated.length === 0} onClick={() => void handleExport('EPL')}>
                 EPL
               </Button>
-              <Button type="button" variant="outline" className="border-gray-300 col-span-2" disabled={generated.length === 0} onClick={() => void handleExport('PRINT')}>
-                <Printer className="w-4 h-4 mr-2" />
-                Print
+              <Button asChild type="button" variant="outline" className="border-gray-300 col-span-2" disabled={generated.length === 0}>
+                <Link href={printCenterHref} aria-disabled={generated.length === 0}>
+                  <Printer className="w-4 h-4 mr-2" />
+                  Print in Print Center
+                </Link>
               </Button>
             </CardContent>
           </Card>

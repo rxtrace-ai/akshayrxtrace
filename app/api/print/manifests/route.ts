@@ -34,7 +34,7 @@ export async function POST(req: Request) {
   const productBatch = body?.product_batch ? String(body.product_batch).trim() : null;
   const packagingLevel = body?.packaging_level ? String(body.packaging_level).trim().toLowerCase() : null;
   const generationBatchIds: string[] = Array.isArray(body?.generation_batch_ids) ? [...new Set<string>((body.generation_batch_ids as unknown[]).map((value) => String(value)))] : [];
-  if (!['pdf','png','zpl','epl','csv','txt'].includes(format) || !Number.isInteger(itemCount) || itemCount < 1 || itemCount > 100000 || !requestId || requestId.length > 120 || (checksum && !/^[a-f0-9]{64}$/i.test(checksum))) {
+  if (!['pdf','png','jpg','zpl','epl','csv','txt'].includes(format) || !Number.isInteger(itemCount) || itemCount < 1 || itemCount > 100000 || !requestId || requestId.length > 120 || (checksum && !/^[a-f0-9]{64}$/i.test(checksum))) {
     return NextResponse.json({ error: 'A supported format and valid item_count are required' }, { status: 400 });
   }
   if ((skuCode || productBatch || packagingLevel || generationBatchIds.length) && (!skuCode || !productBatch || !['unit','box','carton','pallet'].includes(packagingLevel || '') || !generationBatchIds.length)) return NextResponse.json({ error: 'SKU, batch, packaging level and resolved generation batches are required together' }, { status: 400 });
@@ -49,6 +49,12 @@ export async function POST(req: Request) {
     if (batchError) return NextResponse.json({ error: 'Unable to verify generation batch ownership' }, { status: 500 });
     if ((batches || []).length !== resolvedBatchIds.length) return NextResponse.json({ error: 'Generation batch does not match the selected company, SKU and batch' }, { status: 404 });
     if (packagingLevel && (batches || []).some((batch: any) => (packagingLevel === 'unit' ? batch.generation_family !== 'UNIT' : batch.generation_family !== 'SSCC'))) return NextResponse.json({ error: 'Generation batch packaging level does not match the selection' }, { status: 400 });
+  }
+  const printerProfileId = body?.printer_profile_id ? String(body.printer_profile_id) : null;
+  if (printerProfileId) {
+    const { data: printer, error: printerError } = await admin.from('print_printer_profiles').select('id,production_line').eq('company_id', context.companyId).eq('id', printerProfileId).eq('is_active', true).maybeSingle();
+    if (printerError) return NextResponse.json({ error: 'Unable to verify printer profile' }, { status: 500 });
+    if (!printer) return NextResponse.json({ error: 'Printer profile is unavailable in this company' }, { status: 404 });
   }
   const manifestBatchId = resolvedBatchIds.length === 1 ? resolvedBatchIds[0] : null;
   const selectionMetadata = skuCode && productBatch && packagingLevel
@@ -66,6 +72,11 @@ export async function POST(req: Request) {
     request_id: requestId, template_key: templateKey, format, item_count: itemCount, checksum_sha256: checksum,
     status: body?.status === 'reprinted' ? 'reprinted' : 'generated', exported_at: new Date().toISOString(),
     printer_name: body?.printer_name ? String(body.printer_name).slice(0, 120) : null,
+    gtin_snapshot: body?.gtin ? String(body.gtin).slice(0, 32) : null,
+    label_references: Array.isArray(body?.label_references) ? body.label_references.slice(0, 100000) : [],
+    printer_profile_id: printerProfileId,
+    production_line: body?.production_line ? String(body.production_line).slice(0, 120) : null,
+    device_label: body?.device_label ? String(body.device_label).slice(0, 120) : null,
     requested_by: context.userId,
   }).select('*').single();
   if (error) {

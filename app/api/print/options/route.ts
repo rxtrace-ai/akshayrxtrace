@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { phase1Context } from '@/lib/phase1/auth';
+import { filterAcceptedUnitLabels } from '@/lib/printCenter/selection';
 
 const LEVELS = ['unit', 'box', 'carton', 'pallet'] as const;
 type Level = typeof LEVELS[number];
@@ -21,6 +22,7 @@ export async function GET(req: Request) {
   const admin = getSupabaseAdmin();
   const url = new URL(req.url);
   const skuCode = url.searchParams.get('sku_code')?.trim().toUpperCase();
+  const requestedGenerationBatchId = url.searchParams.get('generation_batch_id')?.trim() || null;
 
   if (!skuCode) {
     const [skusResult, mastersResult] = await Promise.all([
@@ -47,17 +49,26 @@ export async function GET(req: Request) {
     .select('id,generation_family,sku_code_snapshot,product_batch_snapshot,unit_sku_master_id,symbol_type,created_at')
     .eq('company_id', context.companyId).ilike('sku_code_snapshot', normalizedCode).order('created_at', { ascending: false }).range(from, to));
   if (generationError) return NextResponse.json({ error: 'Unable to load accepted print batches' }, { status: 500 });
-  const generationIds = (generations || []).map((row: any) => row.id);
+  const selectedGenerations = requestedGenerationBatchId ? (generations || []).filter((row: any) => row.id === requestedGenerationBatchId) : (generations || []);
+  if (requestedGenerationBatchId && !selectedGenerations.length) return NextResponse.json({ error: 'Generated batch was not found for this company and SKU' }, { status: 404 });
+  const generationIds = selectedGenerations.map((row: any) => row.id);
   const byLevel = Object.fromEntries(LEVELS.map((level) => [level, new Map<string, number>()])) as Record<Level, Map<string, number>>;
   for (const level of LEVELS) {
-    const ids = (generations || []).filter((row: any) => level === 'unit' ? row.generation_family === 'UNIT' : row.generation_family === 'SSCC').map((row: any) => row.id);
+    const ids = selectedGenerations.filter((row: any) => level === 'unit' ? row.generation_family === 'UNIT' : row.generation_family === 'SSCC').map((row: any) => row.id);
     if (!ids.length) continue;
     const table = level === 'unit' ? 'labels_units' : level === 'box' ? 'boxes' : `${level}s`;
     for (let start = 0; start < ids.length; start += 500) {
       const chunk = ids.slice(start, start + 500);
-      const result = await allRows((from, to) => admin.from(table).select('generation_batch_id').eq('company_id', context.companyId).in('generation_batch_id', chunk).range(from, to));
+      const result = await allRows((from, to) => admin.from(table).select(level === 'unit' ? 'id,generation_batch_id' : 'generation_batch_id').eq('company_id', context.companyId).in('generation_batch_id', chunk).range(from, to));
       if (result.error) return NextResponse.json({ error: `Unable to count ${level} labels` }, { status: 500 });
-      for (const row of result.data || []) {
+      let countRows = result.data || [];
+      if (level === 'unit' && countRows.length) {
+        const unitIds = countRows.map((row:any)=>row.id);
+        const dispositions:any[]=[];
+        for(let from=0;from<unitIds.length;from+=500){const ids=unitIds.slice(from,from+500);const {data,error}=await admin.from('label_dispositions').select('label_unit_id,disposition,created_at').eq('company_id',context.companyId).in('label_unit_id',ids).order('created_at',{ascending:false});if(error)return NextResponse.json({error:'Unable to verify accepted unit labels'},{status:500});dispositions.push(...(data||[]));}
+        countRows = filterAcceptedUnitLabels(countRows,dispositions);
+      }
+      for (const row of countRows) {
         const id = String((row as any).generation_batch_id);
         byLevel[level].set(id, (byLevel[level].get(id) || 0) + 1);
       }
@@ -68,7 +79,7 @@ export async function GET(req: Request) {
   for (const master of masters || []) {
     const batch = String(master.batch || '').trim();
     if (!batch) continue;
-    const matching = (generations || []).filter((row: any) => String(row.sku_code_snapshot).toUpperCase() === normalizedCode && String(row.product_batch_snapshot || '').toUpperCase() === batch.toUpperCase());
+    const matching = selectedGenerations.filter((row: any) => String(row.sku_code_snapshot).toUpperCase() === normalizedCode && String(row.product_batch_snapshot || '').toUpperCase() === batch.toUpperCase());
     if (!matching.length) continue;
     const key = `${batch.toUpperCase()}|${String(master.gtin || '')}|${String(master.expiry || '')}`;
     const existing = batchMap.get(key) || { sku_code: normalizedCode, batch, gtin: master.gtin, expiry: master.expiry, generation_batch_ids: [], available_by_level: Object.fromEntries(LEVELS.map((level) => [level, 0])) };

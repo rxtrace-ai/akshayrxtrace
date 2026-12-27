@@ -38,6 +38,10 @@ type SSCCLabel = {
   level: GenerationLevel;
   skuCode: string;
   codeType: LabelCodeType;
+  generationBatchId: string;
+  gtin: string | null;
+  batch: string;
+  expiry: string;
 };
 
 type SSCCFormState = {
@@ -343,6 +347,10 @@ export default function SSCCCodeGenerationPage() {
         level: item.level,
         skuCode: selectedSkuMaster.sku_code,
         codeType: normalizeLabelCodeType(form.codeType),
+        generationBatchId: String(out?.data?.generation_batch_id || out?.generation_batch_id || ''),
+        gtin: selectedSkuMaster.gtin,
+        batch: selectedSkuMaster.batch,
+        expiry: selectedSkuMaster.expiry,
       }));
 
       pendingRequest.current = null;
@@ -376,6 +384,13 @@ export default function SSCCCodeGenerationPage() {
       setError(err?.message || `Failed to export ${format}.`);
     }
   }
+
+  const latestSscc = labels[labels.length - 1];
+  const latestSsccBatch = latestSscc ? labels.filter((item) => item.generationBatchId === latestSscc.generationBatchId && item.level === latestSscc.level) : [];
+  const printLevel = latestSscc?.level.toLowerCase() || 'box';
+  const printCenterHref = latestSscc
+    ? `/dashboard/operations/print-center?sku_code=${encodeURIComponent(latestSscc.skuCode)}&batch=${encodeURIComponent(latestSscc.batch)}&level=${printLevel}&quantity=${latestSsccBatch.length}&generation_batch_id=${encodeURIComponent(latestSscc.generationBatchId)}`
+    : '/dashboard/operations/print-center';
 
   if (profileCompleted === false) {
     return (
@@ -719,7 +734,7 @@ export default function SSCCCodeGenerationPage() {
                 PNG
               </Button>
               <Button type="button" variant="outline" className="border-gray-300" disabled={labels.length === 0} onClick={() => void handleExport('PDF')}>
-                PDF
+                Download PDF
               </Button>
               <Button type="button" variant="outline" className="border-gray-300" disabled={labels.length === 0} onClick={() => void handleExport('ZPL')}>
                 ZPL
@@ -727,9 +742,11 @@ export default function SSCCCodeGenerationPage() {
               <Button type="button" variant="outline" className="border-gray-300" disabled={labels.length === 0} onClick={() => void handleExport('EPL')}>
                 EPL
               </Button>
-              <Button type="button" variant="outline" className="border-gray-300 col-span-2" disabled={labels.length === 0} onClick={() => void handleExport('PRINT')}>
-                <Printer className="w-4 h-4 mr-2" />
-                Print
+              <Button asChild type="button" variant="outline" className="border-gray-300 col-span-2" disabled={labels.length === 0}>
+                <Link href={printCenterHref} aria-disabled={labels.length === 0}>
+                  <Printer className="w-4 h-4 mr-2" />
+                  Print in Print Center
+                </Link>
               </Button>
             </CardContent>
           </Card>

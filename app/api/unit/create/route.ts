@@ -529,6 +529,8 @@ async function generate(req: Request) {
 
     const response = successResponse({
       batch_no: batchNo,
+      batch_id: batchLogId,
+      generation_batch_id: batchLogId,
       status: 'SUCCESS',
       generated: rows.length,
       items: rows.map((row) => ({
