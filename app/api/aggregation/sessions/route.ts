@@ -9,7 +9,9 @@ export async function GET() {
   if (!context) return response!;
   const { data, error } = await getSupabaseAdmin().from('aggregation_sessions').select('*,aggregation_scan_events(*)').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(100);
   if (error) return NextResponse.json({ error: 'Unable to load aggregation sessions' }, { status: 500 });
-  return NextResponse.json({ items: data || [] });
+  const { data: imports, error: importsError } = await getSupabaseAdmin().from('traceability_events').select('id,event_time,request_id,payload').eq('company_id', context.companyId).eq('event_type', 'aggregation').order('event_time', { ascending: false }).limit(100);
+  if (importsError) return NextResponse.json({ error: 'Unable to load aggregation history' }, { status: 500 });
+  return NextResponse.json({ items: data || [], imports: imports || [] });
 }
 
 export async function POST(req: Request) {

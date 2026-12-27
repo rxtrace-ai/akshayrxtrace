@@ -16,6 +16,7 @@ import DataMatrixComponent from '@/components/custom/DataMatrixComponent';
 import { supabaseClient } from '@/lib/supabase/client';
 import { exportLabels as exportLabelsUtil, LabelData } from '@/lib/labelExporter';
 import { useSubscriptionSummary } from '@/lib/hooks/useSubscriptionSummary';
+import { validateGTIN } from '@/lib/gs1/gtin';
 import { LABEL_CODE_TYPE_OPTIONS, normalizeLabelCodeType, type LabelCodeType } from '@/lib/labelCodeType';
 
 type GenerationLevel = 'BOX' | 'CARTON' | 'PALLET';
@@ -204,18 +205,14 @@ export default function SSCCCodeGenerationPage() {
           setProfileCompleted(company.profile_completed);
         }
 
-        const res = await fetch('/api/skus?scope=unit_master&gtin_only=true', { cache: 'no-store' });
+        const res = await fetch('/api/skus?scope=unit_master', { cache: 'no-store' });
         const out = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(getApiErrorMessage(out, 'Failed to load SKU Master'));
         }
 
         const nextItems = Array.isArray(out?.items) ? (out.items as UnitSkuMaster[]) : [];
-        const gtinEligible = nextItems.filter((item) => typeof item.gtin === 'string' && item.gtin.trim().length > 0);
-        setSkuMasters(gtinEligible);
-        if (gtinEligible.length > 0) {
-          setForm((prev) => ({ ...prev, unitSkuMasterId: prev.unitSkuMasterId || gtinEligible[0].id }));
-        }
+        setSkuMasters(nextItems);
       } catch (err: any) {
         console.error('[sscc/page] bootstrap_failed', err);
         setError(err?.message || 'Unable to load SKU Master right now. Please refresh and try again.');
@@ -229,6 +226,7 @@ export default function SSCCCodeGenerationPage() {
     () => skuMasters.find((item) => item.id === form.unitSkuMasterId) || null,
     [skuMasters, form.unitSkuMasterId]
   );
+  const selectedSkuValid = !!selectedSkuMaster && validateGTIN(selectedSkuMaster.gtin || '').valid;
 
   const singleRequestedCodes = estimateSsccCodes({
     numberOfPallets: form.numberOfPallets,
@@ -246,6 +244,11 @@ export default function SSCCCodeGenerationPage() {
       : null;
 
   function update<K extends keyof SSCCFormState>(key: K, value: SSCCFormState[K]) {
+    if (key === 'unitSkuMasterId') {
+      pendingRequest.current = null;
+      setError(null);
+      setSuccess(null);
+    }
     setForm((current) => {
       const next = { ...current, [key]: value };
 
@@ -275,8 +278,8 @@ export default function SSCCCodeGenerationPage() {
       setError(generationBlockMessage);
       return;
     }
-    if (!selectedSkuMaster) {
-      setError('Select a GTIN-enabled SKU Master record first.');
+    if (!selectedSkuValid) {
+      setError('A valid GTIN is required for SSCC generation.');
       return;
     }
     if (!form.complianceAck) {
@@ -328,10 +331,7 @@ export default function SSCCCodeGenerationPage() {
       });
 
       const out = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (res.status === 400 || res.status === 401) pendingRequest.current = null;
-        throw new Error(getApiErrorMessage(out, 'Unable to generate SSCC codes right now. Please retry.'));
-      }
+      if (!res.ok) throw new Error(getApiErrorMessage(out, 'Unable to generate SSCC codes right now. Please retry.'));
 
       const data = out?.data ?? out;
       const allItems: Array<any> = [
@@ -362,6 +362,7 @@ export default function SSCCCodeGenerationPage() {
       ].filter(Boolean).join(', ');
       setSuccess(`Generated ${nextLabels.length} SSCC code(s) successfully${out?.data?.batch_no ? ` in batch ${out.data.batch_no}` : ''}${levelBreakdown ? ` (${levelBreakdown})` : ''}.`);
     } catch (err: any) {
+      pendingRequest.current = null;
       setError(err?.message || 'Unable to generate SSCC codes right now. Please retry.');
     } finally {
       setLoading(false);
@@ -391,26 +392,6 @@ export default function SSCCCodeGenerationPage() {
   const printCenterHref = latestSscc
     ? `/dashboard/operations/print-center?sku_code=${encodeURIComponent(latestSscc.skuCode)}&batch=${encodeURIComponent(latestSscc.batch)}&level=${printLevel}&quantity=${latestSsccBatch.length}&generation_batch_id=${encodeURIComponent(latestSscc.generationBatchId)}`
     : '/dashboard/operations/print-center';
-
-  if (profileCompleted === false) {
-    return (
-      <div className="space-y-6">
-        <div>
-          <h1 className="text-3xl font-semibold text-gray-900 mb-1.5">SSCC / Logistics Code Generation</h1>
-          <p className="text-sm text-gray-600">Generate logistics codes using hierarchy: Unit → Box → Carton → Pallet (SSCC).</p>
-        </div>
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertDescription>
-            <strong>Company Setup Required:</strong> Please complete your company setup before generating codes.
-            <Button asChild variant="link" className="p-0 ml-2 h-auto">
-              <Link href="/onboarding/company-setup">Go to Company Setup</Link>
-            </Button>
-          </AlertDescription>
-        </Alert>
-      </div>
-    );
-  }
 
   return (
     <div className="space-y-6">
@@ -447,6 +428,8 @@ export default function SSCCCodeGenerationPage() {
         </AlertDescription>
       </Alert>
 
+      {profileCompleted === false && <Alert variant="destructive"><AlertCircle className="h-4 w-4" /><AlertDescription><strong>Company setup is incomplete.</strong> SKU selection remains available; generation requires completed setup. <Button asChild variant="link" className="p-0 ml-2 h-auto"><Link href="/onboarding/company-setup">Go to Company Setup</Link></Button></AlertDescription></Alert>}
+
       {error && (
         <Alert variant="destructive">
           <AlertCircle className="h-4 w-4" />
@@ -475,15 +458,15 @@ export default function SSCCCodeGenerationPage() {
                   <Select
                     value={form.unitSkuMasterId}
                     onValueChange={(value) => update('unitSkuMasterId', value)}
-                    disabled={loadingMaster || skuMasters.length === 0}
+                    disabled={loadingMaster}
                   >
                     <SelectTrigger id="sscc-sku-master">
-                      <SelectValue placeholder={loadingMaster ? 'Loading SKU Master...' : 'Select GTIN-enabled SKU Master'} />
+                      <SelectValue placeholder={loadingMaster ? 'Loading SKU Master...' : 'Select SKU Master'} />
                     </SelectTrigger>
                     <SelectContent>
                       {skuMasters.map((item) => (
-                        <SelectItem key={item.id} value={item.id}>
-                          {item.sku_code} | {item.gtin}
+                        <SelectItem key={item.id} value={item.id} disabled={!validateGTIN(item.gtin || '').valid}>
+                          {item.sku_code} | {item.gtin || 'No GTIN'}{!validateGTIN(item.gtin || '').valid ? ' — A valid GTIN is required for SSCC generation.' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -522,7 +505,7 @@ export default function SSCCCodeGenerationPage() {
                 </div>
               ) : (
                 <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-800">
-                  No GTIN-enabled SKU Master records are available yet.
+                  {skuMasters.length ? 'Select an enabled SKU Master record to generate SSCCs.' : 'No SKU Master records are available yet.'}
                   <Button asChild variant="link" className="p-0 ml-2 h-auto">
                     <Link href="/dashboard/sku">Create GTIN-enabled SKU Master</Link>
                   </Button>
@@ -638,7 +621,7 @@ export default function SSCCCodeGenerationPage() {
               <Button
                 type="button"
                 onClick={handleGenerate}
-                disabled={loading || !canGenerate || !selectedSkuMaster || !form.complianceAck || !!singleLimitError}
+                disabled={loading || loadingMaster || !canGenerate || !selectedSkuValid || !form.complianceAck || !!singleLimitError || profileCompleted === false}
                 className="w-full bg-blue-600 hover:bg-blue-700"
               >
                 {loading ? 'Generating...' : 'Generate SSCC Codes'}

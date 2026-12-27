@@ -38,7 +38,7 @@ function isSearchResponse(value: unknown): value is SearchResponse {
   );
 }
 
-function responseErrorMessage(payload: any, status: number): string {
+function responseErrorMessage(payload: any, status: number, searchedCode: string): string {
   const code = payload?.error?.code;
   const message = payload?.error?.message;
 
@@ -48,7 +48,9 @@ function responseErrorMessage(payload: any, status: number): string {
       : "Authentication failed. Please sign in again.";
   }
   if (status === 404) {
-    return typeof code === "string" && code ? `${code}: ${message || "Code not found."}` : "CODE_NOT_FOUND: Code not found.";
+    const normalized = searchedCode.trim();
+    const isSscc = /^\d{18}$/.test(normalized) || /^\(00\)\d{18}$/.test(normalized) || /^00\d{18}$/.test(normalized);
+    return isSscc ? "SSCC not found. Create a new SSCC only from SSCC Generation." : (typeof code === "string" && code ? `${code}: ${message || "Code not found."}` : "CODE_NOT_FOUND: Code not found.");
   }
   if (status >= 500) {
     return typeof message === "string" && message.trim()
@@ -59,6 +61,11 @@ function responseErrorMessage(payload: any, status: number): string {
   return typeof payload?.error === "string" && payload.error.trim()
     ? payload.error
     : "Search failed. Please check the code and try again.";
+}
+
+function traceSource(event: { payload?: Record<string, any>; request_id?: string }) {
+  const requestId = String(event.payload?.['rxtrace:requestId'] || event.request_id || '');
+  return requestId.startsWith('csv:') ? 'CSV' : requestId.startsWith('quantity:') ? 'Quantity Assignment' : 'Scan';
 }
 
 function HierarchyCard({
@@ -157,7 +164,7 @@ export default function Page() {
         throw new Error("The search service returned an invalid response.");
       }
 
-      if (!res.ok) throw new Error(responseErrorMessage(payload, res.status));
+      if (!res.ok) throw new Error(responseErrorMessage(payload, res.status, trimmed));
 
       const extracted = payload?.data ?? payload;
       if (!isSearchResponse(extracted)) {
@@ -261,7 +268,7 @@ export default function Page() {
           {!!result.ssccs?.length && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">SSCC identifiers</h2>{result.ssccs.map((sscc) => <div key={sscc.value} className="mt-2 font-mono text-sm">{sscc.value} <span className="text-gray-500">AI (00): {sscc.ai00}</span></div>)}</div>}
           {result.hierarchy && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">Linked children</h2><div className="mt-3 space-y-2 text-sm">{(result.hierarchy.cartons || []).map((item) => <div key={item.id}>Carton · <span className="font-mono">{item.sscc}</span></div>)}{(result.hierarchy.boxes || []).map((item) => <div key={item.id} className="ml-4">Box · <span className="font-mono">{item.sscc}</span></div>)}{(result.hierarchy.units || []).map((item) => <div key={item.id} className="ml-8">Unit · <span className="font-mono">{item.serial}</span></div>)}{!result.hierarchy.cartons?.length && !result.hierarchy.boxes?.length && !result.hierarchy.units?.length && <p className="text-gray-500">No linked children.</p>}</div></div>}
           {!!result.shipments?.length && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">Shipment status</h2>{result.shipments.map((shipment) => <div key={shipment.id} className="mt-2 text-sm">{shipment.shipment_number} · {shipment.status} · {shipment.destination_name}</div>)}</div>}
-          {!!result.timeline?.length && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">Traceability timeline</h2><div className="mt-3 divide-y">{result.timeline.map((event) => <div key={event.id} className="py-2 text-sm"><b>{event.event_type}</b> · {new Date(event.event_time).toLocaleString()} · request {event.request_id || '—'}{event.payload?.['rxtrace:operatorId'] && <span> · operator {event.payload['rxtrace:operatorId']}</span>}{event.payload?.['rxtrace:deviceId'] && <span> · device {event.payload['rxtrace:deviceId']}</span>}{event.payload?.['rxtrace:correctionReason'] && <div className="text-amber-700">Correction: {event.payload['rxtrace:correctionReason']}</div>}</div>)}</div></div>}
+          {!!result.timeline?.length && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">Traceability timeline</h2><div className="mt-3 divide-y">{result.timeline.map((event) => <div key={event.id} className="py-2 text-sm"><b>{event.event_type}</b> · {new Date(event.event_time).toLocaleString()} · request {event.request_id || '—'} · Source {traceSource(event)}{event.payload?.['rxtrace:operatorId'] && <span> · operator {event.payload['rxtrace:operatorId']}</span>}{event.payload?.['rxtrace:deviceId'] && <span> · device {event.payload['rxtrace:deviceId']}</span>}{event.payload?.['rxtrace:correctionReason'] && <div className="text-amber-700">Correction: {event.payload['rxtrace:correctionReason']}</div>}</div>)}</div></div>}
         </div>
       )}
     </div>
