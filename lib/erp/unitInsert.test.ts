@@ -8,13 +8,13 @@ function fixture(replies: unknown[]) {
 describe('ERP insertion accounting', () => {
   it('returns the actual successful bulk insertion count', async () => {
     const f=fixture([{data:rows.map((_,i)=>({id:i})),error:null}]);
-    expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:3,canRefund:true,fatalError:null});
+    expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:3,acceptedSerials:['a','b','c'],duplicateSerials:[],canRefund:true,fatalError:null});
     expect(f.select).toHaveBeenCalledTimes(1);
   });
   it('counts only inserted rows when falling back around duplicates', async () => {
     const duplicate={error:{code:'23505',message:'duplicate'}};
     const f=fixture([duplicate,{data:[{id:1}],error:null},duplicate,{data:[{id:3}],error:null}]);
-    expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:2,duplicates:1,canRefund:true});
+    expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:2,duplicates:1,acceptedSerials:['a','c'],duplicateSerials:['b'],canRefund:true});
     expect(f.results).toEqual({duplicates:1,skipped:1});
   });
   it('preserves the partial count on a confirmed failed insertion', async () => {

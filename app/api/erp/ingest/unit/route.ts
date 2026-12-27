@@ -162,6 +162,8 @@ export async function POST(req: Request) {
     const auditIssues: Array<Record<string, any>> = [];
     const seenSerialKeys = new Set<string>();
     const validRows: UnitInsertRow[] = [];
+    const acceptedSerials: string[] = [];
+    const duplicateSerials: string[] = [];
 
     for (let idx = 0; idx < rows.length; idx++) {
       const row = rows[idx];
@@ -403,6 +405,8 @@ export async function POST(req: Request) {
         });
 
         const { inserted, canRefund } = insertion;
+        acceptedSerials.push(...insertion.acceptedSerials);
+        duplicateSerials.push(...insertion.duplicateSerials);
         let fatalError = insertion.fatalError;
         const refundQty = canRefund ? batch.length - inserted : 0;
         if (refundQty > 0) {
@@ -448,6 +452,11 @@ export async function POST(req: Request) {
       success: true,
       message: `Imported ${results.imported} unit codes. ${results.duplicates} duplicates skipped. ${results.invalid} invalid rows.`,
       results,
+      row_results: [
+        ...acceptedSerials.map((serial) => ({ row: rows.findIndex((row: any) => String(row.serial_number || row.SERIAL_NUMBER || row.serial || '').trim() === serial) + 1, serial, status: 'accepted' })),
+        ...duplicateSerials.map((serial) => ({ row: rows.findIndex((row: any) => String(row.serial_number || row.SERIAL_NUMBER || row.serial || '').trim() === serial) + 1, serial, status: 'duplicate', reason: 'Serial already exists for this company' })),
+        ...auditIssues.map((issue) => ({ row: issue.row, serial: issue.serial_number || '', status: issue.category === 'duplicate' ? 'duplicate' : 'rejected', reason: issue.reason })),
+      ],
     };
 
     await completeErpImportSession({
