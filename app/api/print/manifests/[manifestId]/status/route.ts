@@ -13,7 +13,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ manifes
   const status = String(body?.status || '');
   const requestId = String(body?.request_id || req.headers.get('idempotency-key') || '').trim();
   const reason = body?.reason == null ? null : String(body.reason).trim();
-  if (!['sent_to_printer', 'printed', 'damaged', 'rejected', 'failed'].includes(status) || !requestId || requestId.length > 120 || (['damaged', 'rejected', 'failed'].includes(status) && !reason)) return NextResponse.json({ error: 'Status, request ID and a reason for failed/damaged/rejected are required' }, { status: 400 });
+  if (!['queued', 'sent_to_printer', 'printed', 'damaged', 'rejected', 'failed'].includes(status) || !requestId || requestId.length > 120 || (['damaged', 'rejected', 'failed'].includes(status) && !reason)) return NextResponse.json({ error: 'Status, request ID and a reason for failed/damaged/rejected are required' }, { status: 400 });
   const { data, error } = await getSupabaseAdmin().rpc('phase3_transition_print_manifest', {
     p_company_id: context.companyId, p_manifest_id: manifestId, p_status: status, p_request_id: requestId,
     p_actor_id: context.userId, p_reason: reason, p_event_time: new Date().toISOString(),

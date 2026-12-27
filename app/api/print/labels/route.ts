@@ -96,15 +96,16 @@ export async function GET(req: Request) {
     const { data: record, error: recordError } = await admin.from(table).select('id,sscc,sscc_with_ai,meta,generation_batch_id').eq('company_id',context.companyId).eq('sscc',serial).maybeSingle();
     if (recordError) return NextResponse.json({ error:'Unable to load SSCC label' },{status:500});
     if (!record) return NextResponse.json({ error:'SSCC not found in this company' },{status:404});
-    return NextResponse.json({ item:{ id:record.id, serial:record.sscc, payload:record.sscc_with_ai || `(00)${record.sscc}`, gtin:record.meta?.gtin || null, batch:record.meta?.batch || null, expiry:record.meta?.expiry || null, generation_batch_id:record.generation_batch_id, packaging_level:level, code_type:'GS1_128' } });
+    const {data:generation}=record.generation_batch_id ? await admin.from('code_generation_batches').select('sku_code_snapshot,product_batch_snapshot,gtin_snapshot').eq('company_id',context.companyId).eq('id',record.generation_batch_id).maybeSingle() : {data:null};
+    return NextResponse.json({ item:{ id:record.id, serial:record.sscc, payload:record.sscc_with_ai || `(00)${record.sscc}`, sku_code:generation?.sku_code_snapshot || null, gtin:record.meta?.gtin || generation?.gtin_snapshot || null, batch:record.meta?.batch || generation?.product_batch_snapshot || null, expiry:record.meta?.expiry || null, packaging_quantity:Number(record.meta?.quantity || 0), generation_batch_id:record.generation_batch_id, packaging_level:level, code_type:'GS1_128' } });
   }
   const { data: label, error } = await admin.from('labels_units').select('id,serial,payload,gtin,batch,expiry,generation_batch_id').eq('company_id', context.companyId).eq('serial', serial).maybeSingle();
   if (error) return NextResponse.json({ error: 'Unable to load label' }, { status: 500 });
   if (!label) return NextResponse.json({ error: 'Unit serial not found in this company' }, { status: 404 });
-  let codeType = 'DATAMATRIX';
+  let generation: any = null;
   if (label.generation_batch_id) {
-    const { data: batch } = await admin.from('code_generation_batches').select('symbol_type').eq('company_id', context.companyId).eq('id', label.generation_batch_id).maybeSingle();
-    codeType = 'DATAMATRIX';
+    const {data:metadata}=await admin.from('code_generation_batches').select('sku_code_snapshot,product_batch_snapshot').eq('company_id',context.companyId).eq('id',label.generation_batch_id).maybeSingle();
+    generation=metadata;
   }
-  return NextResponse.json({ item: { ...label, code_type: codeType } });
+  return NextResponse.json({ item: { ...label, sku_code:generation?.sku_code_snapshot || null, code_type: 'DATAMATRIX' } });
 }

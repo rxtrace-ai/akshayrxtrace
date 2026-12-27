@@ -18,7 +18,12 @@ export async function POST(req: Request) {
   try { body = await req.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }
   const plantId = body.plant_id ? String(body.plant_id) : null;
   if (!await canUsePlant(context, plantId)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
-  const line = String(body.production_line || '').trim();
+  const lineId = String(body.production_line_id || '');
+  if (!plantId || !lineId) return NextResponse.json({ error: 'Select a plant and production line' }, { status: 400 });
+  const admin = getSupabaseAdmin();
+  const { data: selectedLine } = await admin.from('plant_production_lines').select('id,name').eq('company_id', context.companyId).eq('plant_id', plantId).eq('id', lineId).eq('is_active', true).maybeSingle();
+  if (!selectedLine) return NextResponse.json({ error: 'Production line does not belong to the selected plant' }, { status: 400 });
+  const line = String(selectedLine.name);
   const name = String(body.printer_name || '').trim();
   const connection = String(body.connection_type || '');
   const supported: string[] = Array.isArray(body.supported_formats) ? [...new Set<string>(body.supported_formats.map((v: unknown) => String(v).toLowerCase()))] : [];
@@ -26,7 +31,7 @@ export async function POST(req: Request) {
   if (!validation.ok) return NextResponse.json({error:validation.error},{status:400});
   if (!canSavePrinterProfile(body.connection_tested===true,body.confirmed===true)) return NextResponse.json({ error: 'Test the connection and confirm the printer before saving its profile' }, { status: 400 });
   const row = {
-    company_id: context.companyId, plant_id: plantId, production_line: line,
+    company_id: context.companyId, plant_id: plantId, production_line: line, production_line_id: lineId,
     printer_name: name, brand: body.brand ? String(body.brand).trim() : null, model: body.model ? String(body.model).trim() : null,
     printer_type: connection === 'windows' || connection === 'usb' ? 'windows' : connection === 'ethernet' ? 'industrial' : 'manual',
     connection_type: connection, local_identifier: body.local_identifier ? String(body.local_identifier) : null,
@@ -34,7 +39,7 @@ export async function POST(req: Request) {
     baud_rate: body.baud_rate ? Number(body.baud_rate) : null, supported_formats: supported,
     default_template: body.default_template || 'standard-unit', last_connection_status: 'connected', last_connection_at: new Date().toISOString(), created_by: context.userId,
   };
-  const { data, error } = await getSupabaseAdmin().from('print_printer_profiles').insert(row).select('*').single();
+  const { data, error } = await admin.from('print_printer_profiles').insert(row).select('*').single();
   if (error) return NextResponse.json({ error: 'Unable to save printer profile' }, { status: 500 });
   return NextResponse.json({ item: data }, { status: 201 });
 }
@@ -46,8 +51,25 @@ export async function PATCH(req: Request) {
   try { body = await req.json(); } catch { return NextResponse.json({ error:'Invalid JSON body' }, { status:400 }); }
   const id = String(body?.id || '');
   const status = String(body?.last_connection_status || '');
-  if (!id || !['connected','failed','offline'].includes(status)) return NextResponse.json({ error:'Printer ID and a valid connection status are required' }, { status:400 });
-  const { data, error } = await getSupabaseAdmin().from('print_printer_profiles').update({ last_connection_status:status, last_connection_at:new Date().toISOString(), updated_at:new Date().toISOString() }).eq('company_id',context.companyId).eq('id',id).select('id').maybeSingle();
+  if (!id) return NextResponse.json({ error:'Printer ID is required' }, { status:400 });
+  const admin = getSupabaseAdmin();
+  const { data: existing } = await admin.from('print_printer_profiles').select('*').eq('company_id',context.companyId).eq('id',id).maybeSingle();
+  if (!existing) return NextResponse.json({ error:'Printer profile is unavailable in this company' }, { status:404 });
+  const patch: Record<string, unknown> = { updated_at:new Date().toISOString() };
+  if (body?.is_active === false) patch.is_active = false;
+  if (['connected','failed','offline'].includes(status)) { patch.last_connection_status = status; patch.last_connection_at = new Date().toISOString(); }
+  if (body?.edit === true) {
+    if (body.connection_tested !== true || body.confirmed !== true) return NextResponse.json({ error:'Test and confirm changes before saving' }, { status:400 });
+    const name = String(body.printer_name || existing.printer_name).trim();
+    const model = String(body.model || existing.model || '').trim();
+    const connection = String(body.connection_type || existing.connection_type);
+    const formats = Array.isArray(body.supported_formats) ? body.supported_formats.map((value: unknown) => String(value).toLowerCase()) : existing.supported_formats;
+    const validation = validatePrinterProfile({ name, line:existing.production_line, connection, formats, ip:body.ip_address ?? existing.ip_address, port:Number(body.port ?? existing.port), baudRate:Number(body.baud_rate ?? existing.baud_rate), localIdentifier:body.local_identifier ?? existing.local_identifier });
+    if (!validation.ok) return NextResponse.json({ error:validation.error }, { status:400 });
+    Object.assign(patch, { printer_name:name, model, brand:body.brand ?? existing.brand, connection_type:connection, supported_formats:formats, ip_address:body.ip_address ?? existing.ip_address, port:body.port ?? existing.port, baud_rate:body.baud_rate ?? existing.baud_rate, local_identifier:body.local_identifier ?? existing.local_identifier, last_connection_status:'connected', last_connection_at:new Date().toISOString() });
+  }
+  if (Object.keys(patch).length === 1) return NextResponse.json({ error:'No printer changes supplied' }, { status:400 });
+  const { data, error } = await admin.from('print_printer_profiles').update(patch).eq('company_id',context.companyId).eq('id',id).select('id').maybeSingle();
   if (error) return NextResponse.json({ error:'Unable to update printer status' }, { status:500 });
   if (!data) return NextResponse.json({ error:'Printer profile is unavailable in this company' }, { status:404 });
   return NextResponse.json({ ok:true });

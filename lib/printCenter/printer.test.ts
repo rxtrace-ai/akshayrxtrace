@@ -8,6 +8,7 @@ describe('Local Print Agent printer setup',()=>{
   it('validates manual Ethernet connection details and supported format',()=>{
     expect(validatePrinterProfile({name:'Line Zebra',line:'Line 1',connection:'ethernet',formats:['zpl'],ip:'10.0.0.12',port:9100})).toMatchObject({ok:true});
     expect(validatePrinterProfile({name:'Line Zebra',line:'Line 1',connection:'ethernet',formats:['zpl'],ip:'',port:9100}).ok).toBe(false);
+    expect(validatePrinterProfile({name:'Line Zebra',line:'Line 1',connection:'ethernet',formats:['pdf'],ip:'10.0.0.12',port:9100}).ok).toBe(false);
   });
   it('validates USB queue and RS-232 COM port plus baud rate',()=>{
     expect(validatePrinterProfile({name:'USB Labeler',line:'Line 1',connection:'usb',formats:['pdf'],localIdentifier:'USB Queue'}).ok).toBe(true);

@@ -27,6 +27,7 @@ type PlantSummary = {
   blocked?: boolean;
   reason?: string | null;
 };
+type LineRow = { id: string; plant_id: string; name: string; is_active: boolean };
 
 export default function DashboardPlantsPage() {
   const [plants, setPlants] = useState<PlantRow[]>([]);
@@ -47,6 +48,37 @@ export default function DashboardPlantsPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [linePlantId, setLinePlantId] = useState("");
+  const [lines, setLines] = useState<LineRow[]>([]);
+  const [lineName, setLineName] = useState("");
+
+  const fetchLines = useCallback(async (plantId: string) => {
+    if (!plantId) { setLines([]); return; }
+    const res = await fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plantId)}`);
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || 'Unable to load production lines');
+    setLines(body.items || []);
+  }, []);
+  useEffect(() => { fetchLines(linePlantId).catch((err) => setError(err.message)); }, [linePlantId, fetchLines]);
+  async function saveLine() {
+    if (!linePlantId || !lineName.trim()) return;
+    setSaving(true); setError('');
+    try {
+      const response = await fetch('/api/user/plants/lines', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ plant_id:linePlantId, name:lineName.trim() }) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to save line');
+      setLineName(''); setMessage(`Production line ${body.item.name} added.`); await fetchLines(linePlantId);
+    } catch (err: any) { setError(err.message || 'Unable to save line'); }
+    finally { setSaving(false); }
+  }
+  async function disableLine(line: LineRow) {
+    setSaving(true); setError('');
+    try {
+      const response = await fetch('/api/user/plants/lines', { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ id:line.id, is_active:false }) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to disable line');
+      await fetchLines(linePlantId);
+    } catch (err: any) { setError(err.message || 'Unable to disable line'); }
+    finally { setSaving(false); }
+  }
 
   const readPayload = async (response: Response): Promise<Record<string, any>> => {
     const payload: unknown = await response.json().catch(() => null);
@@ -195,6 +227,7 @@ export default function DashboardPlantsPage() {
                 <thead className="text-xs uppercase text-gray-400">
                   <tr>
                     <th className="px-2 py-2">Name</th>
+                    <th className="px-2 py-2">Lines</th>
                     <th className="px-2 py-2">Address</th>
                     <th className="px-2 py-2">Location</th>
                     <th className="px-2 py-2">Status</th>
@@ -205,6 +238,7 @@ export default function DashboardPlantsPage() {
                   {plants.map((plant) => (
                     <tr key={plant.id} className="border-t border-gray-100">
                       <td className="px-2 py-2">{plant.name}</td>
+                      <td className="px-2 py-2"><Button size="sm" variant="outline" onClick={() => setLinePlantId(plant.id)}>Production lines</Button></td>
                       <td className="px-2 py-2">
                         {plant.street_address}, {plant.city_state}
                       </td>
@@ -231,6 +265,15 @@ export default function DashboardPlantsPage() {
           )}
         </CardContent>
       </Card>
+
+      {linePlantId && <Card>
+        <CardHeader><CardTitle>Production lines · {plants.find((plant) => plant.id === linePlantId)?.name}</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex gap-2"><Input aria-label="Production line name" placeholder="Line name" value={lineName} onChange={(event) => setLineName(event.target.value)} /><Button disabled={saving || !lineName.trim()} onClick={() => void saveLine()}>Add line</Button></div>
+          {lines.map((line) => <div key={line.id} className="flex items-center justify-between border-b py-2"><span>{line.name}</span><Button variant="outline" size="sm" disabled={saving} onClick={() => void disableLine(line)}>Disable</Button></div>)}
+          {!lines.length && <p className="text-sm text-gray-500">No production lines configured for this plant.</p>}
+        </CardContent>
+      </Card>}
 
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4">
