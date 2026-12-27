@@ -1,5 +1,14 @@
 export const PRINTER_FORMATS = ['pdf','png','jpg','zpl','epl','txt','csv'] as const;
 export type PrinterConnection = 'windows' | 'ethernet' | 'usb' | 'rs232';
+export type PrintAgentState = 'online' | 'offline' | 'no-printers' | 'detected' | 'connection-failed';
+
+export function getPrintAgentState(healthOk: boolean, printerCount: number, connectionFailed = false): PrintAgentState {
+  if (connectionFailed) return 'connection-failed';
+  if (!healthOk) return 'offline';
+  return printerCount > 0 ? 'detected' : 'no-printers';
+}
+
+export function canDownloadLabel() { return true; }
 
 export function validatePrinterProfile(input: { name:string; line:string; connection:string; formats:string[]; ip?:string; port?:number; baudRate?:number; localIdentifier?:string }) {
   if (!input.name.trim() || !input.line.trim()) return { ok:false as const, error:'Printer name and production line are required' };

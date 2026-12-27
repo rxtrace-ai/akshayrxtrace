@@ -12,6 +12,7 @@ import { resolveCompanyIdFromRequest } from '@/lib/company/resolve';
 import { enforceEntitlement } from '@/lib/entitlement/enforce';
 import { UsageType } from '@/lib/entitlement/usageTypes';
 import { generateUnitSerial } from '@/lib/serial/unitSerial';
+import { createFreshSerialCandidates } from '@/lib/serial/freshCandidates';
 import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } from '@/lib/user/idempotency';
 import { createCodeGenerationBatch, updateCodeGenerationBatch } from '@/lib/codeGeneration/batches';
 import { gs1DigitalLink } from '@/lib/epcis/v2';
@@ -345,15 +346,6 @@ async function generate(req: Request) {
             mrp: resolvedMrp || undefined,
           });
 
-    const allocateUniqueSerial = (usedSerials: Set<string>) => {
-      let serial = '';
-      do {
-        serial = generateUnitSerial();
-      } while (usedSerials.has(serial));
-      usedSerials.add(serial);
-      return serial;
-    };
-
     const createRow = (serial: string): UnitLabelRow => {
       const payload = buildPayloadForSerial(serial);
       return {
@@ -375,16 +367,22 @@ async function generate(req: Request) {
 
     const usedSerials = new Set<string>();
     const rows: UnitLabelRow[] = [];
-    for (let i = 0; i < qty; i++) {
-      rows.push(createRow(allocateUniqueSerial(usedSerials)));
+    for (const serial of createFreshSerialCandidates(qty, generateUnitSerial, usedSerials)) {
+      usedSerials.add(serial);
+      rows.push(createRow(serial));
     }
 
-    const regenerateBatchSerials = (batchRows: UnitLabelRow[]) => {
-      for (const row of batchRows) {
-        usedSerials.delete(row.serial);
-      }
-      for (const row of batchRows) {
-        const serial = allocateUniqueSerial(usedSerials);
+    const regenerateBatchSerials = async (batchRows: UnitLabelRow[]) => {
+      const { data: existing, error: existingError } = await supabase.from('labels_units')
+        .select('serial').eq('company_id', authCompanyId).in('serial', batchRows.map((row) => row.serial));
+      if (existingError) throw existingError;
+      const existingSerials = new Set((existing || []).map((row: { serial: string }) => row.serial));
+      const previousCandidates = new Set([...usedSerials, ...batchRows.map((row) => row.serial), ...existingSerials]);
+      const replacements = createFreshSerialCandidates(batchRows.length, generateUnitSerial, previousCandidates);
+      for (let i = 0; i < batchRows.length; i += 1) {
+        const row = batchRows[i];
+        const serial = replacements[i];
+        usedSerials.add(serial);
         const payload = buildPayloadForSerial(serial);
         row.serial = serial;
         row.gs1_payload = payload;
@@ -404,6 +402,9 @@ async function generate(req: Request) {
 
     for (let i = 0; i < rows.length; i += DB_INSERT_BATCH_SIZE) {
       const batch = rows.slice(i, i + DB_INSERT_BATCH_SIZE);
+      // Check the database before attempting the insert. The unique constraint remains
+      // the final race-safe guard; any collision is discarded and regenerated below.
+      await regenerateBatchSerials(batch);
       const consumptionRequestId = `${IDEMPOTENCY_ENDPOINT}:${idempotency.kind === 'ok' ? idempotency.key : 'gen'}:batch:${i / DB_INSERT_BATCH_SIZE}`;
       const decision = await enforceEntitlement({
         companyId: authCompanyId,
@@ -482,11 +483,11 @@ async function generate(req: Request) {
             },
           });
           await rollbackGeneration();
-          const response = errorResponse('CONFLICT', 'Duplicate serial detected after retries. Please try again.', 409);
+          const response = errorResponse('CONFLICT', 'Generation request FAILED after serial collisions. No labels were committed and quota was refunded. Start a new generation request to receive fresh serials.', 409);
           return NextResponse.json(response.payload, { status: response.status });
         }
 
-        regenerateBatchSerials(batch);
+        await regenerateBatchSerials(batch);
       }
     }
 

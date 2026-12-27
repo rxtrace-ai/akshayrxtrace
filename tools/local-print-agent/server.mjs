@@ -4,38 +4,43 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const PORT = Number(process.env.RXTRACE_PRINT_AGENT_PORT || 17832);
-const origins = new Set((process.env.RXTRACE_PRINT_AGENT_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000').split(',').map((origin) => origin.trim()).filter(Boolean));
+export function parseAllowedOrigins(value = process.env.RXTRACE_PRINT_AGENT_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000') {
+  return new Set(value.split(',').map((origin) => origin.trim()).filter(Boolean));
+}
 const allowed = new Set(['pdf','png','jpg','zpl','epl','txt','csv']);
 const send = (res, code, value, origin = res.rxOrigin) => { res.writeHead(code, { 'Content-Type': 'application/json', ...(origin ? { 'Access-Control-Allow-Origin':origin, 'Vary':'Origin' } : {}), 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type' }); res.end(JSON.stringify(value)); };
 const body = (req) => new Promise((resolve, reject) => { let raw = ''; req.on('data', (chunk) => { raw += chunk; if (raw.length > 2_000_000) reject(new Error('Request too large')); }); req.on('end', () => { try { resolve(JSON.parse(raw || '{}')); } catch { reject(new Error('Invalid JSON')); } }); });
-function printers() {
+export function discoverPrinters() {
   return new Promise((resolve) => {
     if (process.platform !== 'win32') return resolve([]);
     const script = 'Get-Printer | Select-Object Name,DriverName,PrinterStatus,PortName | ConvertTo-Json -Compress';
     const child = spawn('powershell.exe', ['-NoProfile','-NonInteractive','-Command',script], { windowsHide: true });
-    let out = ''; child.stdout.on('data', (chunk) => out += chunk); child.on('close', () => { try { const parsed = JSON.parse(out || '[]'); const rows = Array.isArray(parsed) ? parsed : [parsed]; resolve(rows.map((p) => ({ name:p.Name, model:p.DriverName, status:String(p.PrinterStatus || 'unknown'), identifier:p.PortName, formats:['pdf','png','jpg','txt','csv'] }))); } catch { resolve([]); } });
+    let out = ''; child.stdout.on('data', (chunk) => out += chunk); child.on('close', () => { try { const parsed = JSON.parse(out || '[]'); const rows = Array.isArray(parsed) ? parsed : [parsed]; resolve(rows.map((p) => ({ name:p.Name, model:p.DriverName, type:'windows', status:String(p.PrinterStatus || 'unknown'), connection_identifier:p.PortName, identifier:p.PortName, supported_formats:['pdf','png','jpg','txt','csv'], formats:['pdf','png','jpg','txt','csv'] }))); } catch { resolve([]); } });
     child.on('error', () => resolve([]));
   });
 }
 function testTcp(host, port, timeout = 2500) {
   return new Promise((resolve) => { const socket = net.createConnection({ host, port }); const finish = (ok) => { socket.destroy(); resolve(ok); }; socket.setTimeout(timeout); socket.once('connect', () => finish(true)); socket.once('error', () => finish(false)); socket.once('timeout', () => finish(false)); });
 }
+export function createAgentServer({ allowedOrigins = parseAllowedOrigins(), printerDiscovery = discoverPrinters } = {}) {
 const server = http.createServer(async (req, res) => {
   const origin = req.headers.origin || '';
   res.rxOrigin = origin;
-  if (origin && !origins.has(origin)) return send(res, 403, { error:'Origin is not allowed by the local print agent' });
+  if (origin && !allowedOrigins.has(origin)) return send(res, 403, { error:'Origin is not allowed by the local print agent' });
   if (req.method === 'OPTIONS') { if (!origin) { res.writeHead(204); return res.end(); } res.writeHead(204, { 'Access-Control-Allow-Origin':origin, 'Vary':'Origin', 'Access-Control-Allow-Methods':'GET,POST,OPTIONS', 'Access-Control-Allow-Headers':'Content-Type' }); return res.end(); }
   const path = new URL(req.url || '/', 'http://127.0.0.1').pathname;
-  if (req.method === 'GET' && path === '/health') return send(res, 200, { running:true, version:'1.0.0' }, origin);
-  if (req.method === 'GET' && path === '/printers') return send(res, 200, { items: await printers() }, origin);
+  if (req.method === 'GET' && (path === '/health' || path === '/api/health')) return send(res, 200, { status:'online', running:true, version:'1.0.0' }, origin);
+  if (req.method === 'GET' && (path === '/printers' || path === '/api/printers')) return send(res, 200, { items: await printerDiscovery() }, origin);
   if (req.method !== 'POST') return send(res, 404, { error:'Not found' }, origin);
   try {
     const input = await body(req);
     if (path === '/test-connection') {
       if (input.connection_type === 'ethernet') return send(res, 200, { connected:await testTcp(String(input.ip_address || ''), Number(input.port)), status:'tested' });
-      if (input.connection_type === 'windows') { const list = await printers(); return send(res, 200, { connected:list.some((p) => p.name === input.printer_name), status:'tested' }); }
+      if (input.connection_type === 'windows') { const list = await printerDiscovery(); return send(res, 200, { connected:list.some((p) => p.name === input.printer_name), status:'tested' }); }
       if (input.connection_type === 'usb' || input.connection_type === 'rs232') {
         const identifier = String(input.local_identifier || '');
         if (!identifier || process.platform !== 'win32') return send(res, 200, { connected:false, status:'manual_confirmation_required', message:'Provide a Windows device identifier (printer queue or COM port) to test this connection.' });
@@ -55,7 +60,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (input.connection_type === 'windows' || input.connection_type === 'usb') {
         const queueName = input.local_identifier || input.printer;
-        const list = await printers(); if (!list.some((p) => p.name === queueName)) return send(res, 404, { error:'Windows printer queue is not installed' });
+        const list = await printerDiscovery(); if (!list.some((p) => p.name === queueName)) return send(res, 404, { error:'Windows printer queue is not installed' });
         if (['pdf','png','jpg'].includes(String(input.format).toLowerCase())) {
           const folder = await mkdtemp(join(tmpdir(),'rxtrace-print-'));
           const file = join(folder, `label.${String(input.format).toLowerCase()}`);
@@ -81,4 +86,9 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error:'Not found' });
   } catch (error) { return send(res, 400, { error:error instanceof Error ? error.message : 'Agent request failed' }, origin); }
 });
-server.listen(PORT, '127.0.0.1', () => console.log(`RxTrace Local Print Agent listening on http://127.0.0.1:${PORT}`));
+return server;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  createAgentServer().listen(PORT, '127.0.0.1', () => console.log(`RxTrace Local Print Agent listening on http://127.0.0.1:${PORT}`));
+}

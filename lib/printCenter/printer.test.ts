@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canSavePrinterProfile, detectedPrinterLabel, validatePrinterProfile } from './printer';
+import { canDownloadLabel, canSavePrinterProfile, detectedPrinterLabel, getPrintAgentState, validatePrinterProfile } from './printer';
 
 describe('Local Print Agent printer setup',()=>{
   it('displays detected printer name, model and status',()=>{
@@ -18,5 +18,14 @@ describe('Local Print Agent printer setup',()=>{
     expect(canSavePrinterProfile(false,true)).toBe(false);
     expect(canSavePrinterProfile(true,false)).toBe(false);
     expect(canSavePrinterProfile(true,true)).toBe(true);
+  });
+  it('reports online, offline, empty, and failed agent states clearly',()=>{
+    expect(getPrintAgentState(true, 0)).toBe('no-printers');
+    expect(getPrintAgentState(true, 1)).toBe('detected');
+    expect(getPrintAgentState(false, 0)).toBe('offline');
+    expect(getPrintAgentState(false, 0, true)).toBe('connection-failed');
+  });
+  it('keeps label download available as the printer fallback',()=>{
+    expect(canDownloadLabel()).toBe(true);
   });
 });
