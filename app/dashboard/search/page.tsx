@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabaseClient } from "@/lib/supabase/client";
 
 type TraceCounts = {
@@ -19,6 +19,11 @@ type SearchResponse = {
   carton_sscc?: string;
   pallet_sscc?: string;
   counts?: TraceCounts;
+  hierarchy?: { unit?: any; box?: any; carton?: any; pallet?: any; boxes?: any[]; cartons?: any[]; units?: any[] };
+  product?: { sku_code?: string | null; gtin?: string | null; batch?: string | null; expiry?: string | null };
+  ssccs?: Array<{ value: string; ai00: string }>;
+  timeline?: Array<{ id: string; event_type: string; event_time: string; created_by?: string; request_id?: string; payload?: Record<string, any> }>;
+  shipments?: Array<{ id: string; shipment_number: string; status: string; destination_name: string }>;
 };
 
 const SEARCH_TYPES = ["UNIT", "BOX", "CARTON", "PALLET"] as const;
@@ -90,6 +95,7 @@ export default function Page() {
   const [result, setResult] = useState<SearchResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const autoSearchStarted = useRef(false);
 
   const chain = useMemo(() => {
     if (!result) return null;
@@ -109,8 +115,8 @@ export default function Page() {
     }));
   }, [result]);
 
-  async function handleSearch() {
-    const trimmed = code.trim();
+  const handleSearch = useCallback(async (searchValue = code) => {
+    const trimmed = searchValue.trim();
 
     if (!trimmed) {
       setError("Please enter or scan a code.");
@@ -164,7 +170,14 @@ export default function Page() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [code]);
+
+  useEffect(() => {
+    if (autoSearchStarted.current) return;
+    autoSearchStarted.current = true;
+    const initialCode = new URLSearchParams(window.location.search).get('code');
+    if (initialCode) { setCode(initialCode); void handleSearch(initialCode); }
+  }, [handleSearch]);
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key === "Enter") {
@@ -198,7 +211,7 @@ export default function Page() {
         />
 
         <button
-          onClick={handleSearch}
+          onClick={() => void handleSearch()}
           disabled={loading}
           className="bg-blue-600 text-white px-6 py-2 rounded-lg hover:bg-blue-700 disabled:opacity-50"
         >
@@ -244,6 +257,11 @@ export default function Page() {
               </div>
             </div>
           )}
+          {result.product && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">Product identity</h2><dl className="mt-3 grid grid-cols-2 gap-3 text-sm md:grid-cols-4">{[['SKU', result.product.sku_code], ['GTIN', result.product.gtin], ['Batch', result.product.batch], ['Expiry', result.product.expiry]].map(([label, value]) => <div key={String(label)}><dt className="text-gray-500">{label}</dt><dd className="font-medium">{value || '—'}</dd></div>)}</dl></div>}
+          {!!result.ssccs?.length && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">SSCC identifiers</h2>{result.ssccs.map((sscc) => <div key={sscc.value} className="mt-2 font-mono text-sm">{sscc.value} <span className="text-gray-500">AI (00): {sscc.ai00}</span></div>)}</div>}
+          {result.hierarchy && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">Linked children</h2><div className="mt-3 space-y-2 text-sm">{(result.hierarchy.cartons || []).map((item) => <div key={item.id}>Carton · <span className="font-mono">{item.sscc}</span></div>)}{(result.hierarchy.boxes || []).map((item) => <div key={item.id} className="ml-4">Box · <span className="font-mono">{item.sscc}</span></div>)}{(result.hierarchy.units || []).map((item) => <div key={item.id} className="ml-8">Unit · <span className="font-mono">{item.serial}</span></div>)}{!result.hierarchy.cartons?.length && !result.hierarchy.boxes?.length && !result.hierarchy.units?.length && <p className="text-gray-500">No linked children.</p>}</div></div>}
+          {!!result.shipments?.length && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">Shipment status</h2>{result.shipments.map((shipment) => <div key={shipment.id} className="mt-2 text-sm">{shipment.shipment_number} · {shipment.status} · {shipment.destination_name}</div>)}</div>}
+          {!!result.timeline?.length && <div className="w-full max-w-3xl rounded-xl border bg-white p-5"><h2 className="font-semibold">Traceability timeline</h2><div className="mt-3 divide-y">{result.timeline.map((event) => <div key={event.id} className="py-2 text-sm"><b>{event.event_type}</b> · {new Date(event.event_time).toLocaleString()} · request {event.request_id || '—'}{event.payload?.['rxtrace:operatorId'] && <span> · operator {event.payload['rxtrace:operatorId']}</span>}{event.payload?.['rxtrace:deviceId'] && <span> · device {event.payload['rxtrace:deviceId']}</span>}{event.payload?.['rxtrace:correctionReason'] && <div className="text-amber-700">Correction: {event.payload['rxtrace:correctionReason']}</div>}</div>)}</div></div>}
         </div>
       )}
     </div>

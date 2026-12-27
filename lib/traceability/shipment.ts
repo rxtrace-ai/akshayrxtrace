@@ -6,6 +6,10 @@ export function isShipmentHierarchyComplete(counts: HierarchyCounts) {
   return counts.pallets > 0 && counts.cartons > 0 && counts.boxes > 0 && counts.units > 0;
 }
 
+export function isEveryPalletHierarchyComplete(counts: Map<string, Omit<HierarchyCounts, 'pallets'>>) {
+  return counts.size > 0 && [...counts.values()].every((item) => item.cartons > 0 && item.boxes > 0 && item.units > 0);
+}
+
 export function shippingEvent(input: {
   eventTime: string;
   shipmentNumber: string;

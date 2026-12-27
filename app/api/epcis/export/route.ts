@@ -77,7 +77,7 @@ export async function GET(req: Request) {
     }
   }
   if (shipmentId) {
-    const { data: shipment, error: shipmentError } = await admin.from('shipments').select('id')
+    const { data: shipment, error: shipmentError } = await admin.from('shipments').select('id,plant_id,shipment_number')
       .eq('company_id', context.companyId).eq('id', shipmentId).maybeSingle();
     if (shipmentError || !shipment) return NextResponse.json({ success: false, errors: ['Shipment not found'] }, { status: 404 });
     const { data: records, error } = await admin.from('traceability_events').select('payload')
@@ -85,7 +85,13 @@ export async function GET(req: Request) {
     if (error) return NextResponse.json({ success: false, errors: ['Unable to load shipment event history'] }, { status: 500 });
     for (const record of records || []) {
       const payload = (record as any).payload;
-      if (payload && typeof payload === 'object' && payload.type && payload.eventTime) events.push(payload as EpcisEvent);
+      if (payload && typeof payload === 'object' && payload.type && payload.eventTime) events.push({
+        ...(payload as EpcisEvent),
+        'rxtrace:companyId': context.companyId,
+        'rxtrace:plantId': shipment.plant_id || null,
+        'rxtrace:shipmentId': shipment.id,
+        'rxtrace:shipmentNumber': shipment.shipment_number,
+      });
     }
   }
   const validation = validateEpcisEvents(events);

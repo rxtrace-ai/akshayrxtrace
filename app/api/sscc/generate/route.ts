@@ -84,12 +84,12 @@ async function resolveSkuForSscc(opts: {
   supabase: ReturnType<typeof getSupabaseAdmin>;
   companyId: string;
   unitSkuMasterId: string;
-}): Promise<{ skuCode: string; gtin: string; batch: string; legacySkuId: string | null }> {
+}): Promise<{ skuCode: string; gtin: string; batch: string; expiry: string; legacySkuId: string | null }> {
   const { supabase, companyId, unitSkuMasterId } = opts;
 
   const { data: unitMaster, error: unitMasterError } = await supabase
     .from('unit_sku_master')
-    .select('sku_code, gtin, batch')
+    .select('sku_code, gtin, batch, expiry')
     .eq('company_id', companyId)
     .eq('id', unitSkuMasterId)
     .is('deleted_at', null)
@@ -100,6 +100,7 @@ async function resolveSkuForSscc(opts: {
   const skuCode = String(unitMaster?.sku_code || '').trim().toUpperCase();
   const gtin = String(unitMaster?.gtin || '').trim();
   const batch = String(unitMaster?.batch || '').trim();
+  const expiry = String(unitMaster?.expiry || '').trim();
 
   if (!skuCode) throw new Error(SKU_NOT_FOUND_ERROR);
   if (!gtin) throw new Error(SKU_GTIN_REQUIRED_ERROR);
@@ -118,6 +119,7 @@ async function resolveSkuForSscc(opts: {
     skuCode,
     gtin,
     batch,
+    expiry,
     legacySkuId: legacySku?.id ?? null,
   };
 }
@@ -567,6 +569,63 @@ async function generate(req: Request) {
     const insertedBoxes = await insertConfirmedRows<BoxRow>(supabase, 'boxes', boxesToInsert, rollbackGeneration);
 
     insertedBoxIds.push(...insertedBoxes.map((row) => row.id || '').filter(Boolean));
+
+    const eventTime = new Date().toISOString();
+    const generatedAggregationEvents = [
+      ...insertedCartons.map((carton: any) => {
+        const children = insertedBoxes.filter((box: any) => box.carton_id === carton.id);
+        if (!children.length) return null;
+        return {
+          company_id: authCompanyId, event_type: 'aggregation', event_time: eventTime,
+          business_step: 'urn:epcglobal:cbv:bizstep:packing', disposition: 'urn:epcglobal:cbv:disp:in_progress',
+          request_id: `sscc-aggregation:${batchLogId}:carton:${carton.id}`, correlation_id: batchLogId,
+          created_by: user.id,
+          payload: {
+            type: 'AggregationEvent', eventTime, eventTimeZoneOffset: '+00:00', action: 'ADD',
+            bizStep: 'urn:epcglobal:cbv:bizstep:packing', disposition: 'urn:epcglobal:cbv:disp:in_progress',
+            parentID: `https://id.gs1.org/00/${carton.sscc}`,
+            childEPCs: children.map((box: any) => `https://id.gs1.org/00/${box.sscc}`),
+            ilmd: { lotNumber: sku.batch, itemExpirationDate: sku.expiry },
+            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': null, 'rxtrace:operatorId': user.id,
+            'rxtrace:deviceId': null, 'rxtrace:requestId': `sscc-aggregation:${batchLogId}:carton:${carton.id}`,
+            'rxtrace:parentCode': carton.sscc, 'rxtrace:parentLevel': 'carton',
+            'rxtrace:sscc': carton.sscc, 'rxtrace:ssccWithAi': `(00)${carton.sscc}`,
+            'rxtrace:product': { skuCode: sku.skuCode, gtin: sku.gtin, batch: sku.batch, expiry: sku.expiry },
+            'rxtrace:children': children.map((box: any) => ({ epc: `https://id.gs1.org/00/${box.sscc}`, sscc: box.sscc, ssccWithAi: `(00)${box.sscc}` })),
+          },
+        };
+      }),
+      ...insertedPallets.map((pallet: any) => {
+        const children = insertedCartons.filter((carton: any) => carton.pallet_id === pallet.id);
+        if (!children.length) return null;
+        return {
+          company_id: authCompanyId, event_type: 'aggregation', event_time: eventTime,
+          business_step: 'urn:epcglobal:cbv:bizstep:packing', disposition: 'urn:epcglobal:cbv:disp:in_progress',
+          request_id: `sscc-aggregation:${batchLogId}:pallet:${pallet.id}`, correlation_id: batchLogId,
+          created_by: user.id,
+          payload: {
+            type: 'AggregationEvent', eventTime, eventTimeZoneOffset: '+00:00', action: 'ADD',
+            bizStep: 'urn:epcglobal:cbv:bizstep:packing', disposition: 'urn:epcglobal:cbv:disp:in_progress',
+            parentID: `https://id.gs1.org/00/${pallet.sscc}`,
+            childEPCs: children.map((carton: any) => `https://id.gs1.org/00/${carton.sscc}`),
+            ilmd: { lotNumber: sku.batch, itemExpirationDate: sku.expiry },
+            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': null, 'rxtrace:operatorId': user.id,
+            'rxtrace:deviceId': null, 'rxtrace:requestId': `sscc-aggregation:${batchLogId}:pallet:${pallet.id}`,
+            'rxtrace:parentCode': pallet.sscc, 'rxtrace:parentLevel': 'pallet',
+            'rxtrace:sscc': pallet.sscc, 'rxtrace:ssccWithAi': `(00)${pallet.sscc}`,
+            'rxtrace:product': { skuCode: sku.skuCode, gtin: sku.gtin, batch: sku.batch, expiry: sku.expiry },
+            'rxtrace:children': children.map((carton: any) => ({ epc: `https://id.gs1.org/00/${carton.sscc}`, sscc: carton.sscc, ssccWithAi: `(00)${carton.sscc}` })),
+          },
+        };
+      }),
+    ].filter(Boolean);
+    if (generatedAggregationEvents.length) {
+      const { error: eventError } = await supabase.from('traceability_events').insert(generatedAggregationEvents);
+      if (eventError) {
+        await rollbackGeneration();
+        throw new Error('Packaging hierarchy trace events could not be saved; generated SSCCs were rolled back.');
+      }
+    }
 
     await updateCodeGenerationBatch({
       batchId: batchLogId,

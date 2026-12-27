@@ -20,21 +20,50 @@ export async function POST(req: Request, route: { params: Promise<{ sessionId: s
   if (!await canUsePlant(context, session.plant_id)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
   const { data: replay } = await admin.from('aggregation_scan_events').select('*').eq('company_id', context.companyId).eq('session_id', sessionId).eq('idempotency_key', idempotencyKey).maybeSingle();
   if (replay) return NextResponse.json({ item: replay, duplicate_request: true });
+  if (session.status === 'paused') return NextResponse.json({ error: 'Aggregation session is paused; resume it before scanning' }, { status: 409 });
   const expectedLevel = session.parent_level === 'box' ? 'unit' : session.parent_level === 'carton' ? 'box' : 'carton';
   const table = expectedLevel === 'unit' ? 'labels_units' : expectedLevel === 'box' ? 'boxes' : 'cartons';
   const codeColumn = expectedLevel === 'unit' ? 'serial' : 'sscc';
-  const { data: child, error: childError } = await admin.from(table).select(expectedLevel === 'unit' ? 'id,batch,sku_id' : 'id,sku_id').eq('company_id', context.companyId).eq(codeColumn, code).maybeSingle();
+  const childFields = expectedLevel === 'unit' ? 'id,batch,gtin,expiry,sku_id,unit_sku_master_id,box_id' : expectedLevel === 'box' ? 'id,sku_id,unit_sku_master_id,carton_id' : 'id,sku_id,unit_sku_master_id,pallet_id';
+  const { data: child, error: childError } = await admin.from(table).select(childFields).eq('company_id', context.companyId).eq(codeColumn, code).maybeSingle();
   const childData = child as any;
   let scanStatus = 'accepted';
   let detail: string | null = null;
-  if (childError || !child) { scanStatus = 'invalid'; detail = 'Code not found for this company'; }
-  else if (body?.packaging_level && body.packaging_level !== expectedLevel) { scanStatus = 'wrong_level'; detail = 'Scanned packaging level does not match the session'; }
-  else if (expectedLevel === 'unit' && session.expected_batch && childData?.batch !== session.expected_batch) { scanStatus = 'wrong_batch'; detail = 'Scanned unit belongs to a different batch'; }
-  else if (session.expected_sku_code) {
+  if (body?.packaging_level && body.packaging_level !== expectedLevel) { scanStatus = 'wrong_level'; detail = 'Scanned packaging level does not match the session'; }
+  else if (childError || !child) { scanStatus = 'invalid'; detail = 'Code not found for this company'; }
+  else if ((expectedLevel === 'unit' && childData?.box_id) || (expectedLevel === 'box' && childData?.carton_id) || (expectedLevel === 'carton' && childData?.pallet_id)) { scanStatus = 'already_aggregated'; detail = 'Scanned item is already assigned to a parent container'; }
+  else if (session.expected_sku_code || session.expected_batch || childData?.unit_sku_master_id) {
+    const parentTable = session.parent_level === 'box' ? 'boxes' : session.parent_level === 'carton' ? 'cartons' : 'pallets';
+    const { data: parent } = await admin.from(parentTable).select('sku_id,unit_sku_master_id').eq('company_id', context.companyId).eq('sscc', session.parent_code).maybeSingle();
+    const parentMasterId = (parent as any)?.unit_sku_master_id;
+    const childMasterId = childData?.unit_sku_master_id;
+    if (parentMasterId && childMasterId && parentMasterId !== childMasterId) {
+      scanStatus = 'incompatible'; detail = 'Scanned item has a different product, GTIN, batch, or expiry from the parent';
+    }
+    const expectedMasterId = parentMasterId || childMasterId;
+    const { data: master } = expectedMasterId
+      ? await admin.from('unit_sku_master').select('sku_code,gtin,batch,expiry').eq('company_id', context.companyId).eq('id', expectedMasterId).maybeSingle()
+      : { data: null };
+    if (scanStatus === 'accepted' && session.expected_batch && String(master?.batch || childData?.batch || '') !== session.expected_batch) {
+      scanStatus = 'wrong_batch'; detail = 'Scanned item belongs to a different batch';
+    }
+    if (scanStatus === 'accepted' && session.expected_sku_code && String(master?.sku_code || '').toUpperCase() !== String(session.expected_sku_code).toUpperCase()) {
+      scanStatus = 'incompatible'; detail = 'Scanned item belongs to a different SKU';
+    }
+    if (scanStatus === 'accepted' && expectedLevel === 'unit' && master && (
+      String(childData.gtin || '') !== String(master.gtin || '') || String(childData.expiry || '') !== String(master.expiry || '')
+    )) {
+      scanStatus = 'incompatible'; detail = 'Scanned unit GTIN or expiry does not match its approved SKU Master record';
+    }
+    if (scanStatus === 'accepted' && parent?.sku_id && childData?.sku_id && parent.sku_id !== childData.sku_id) {
+      scanStatus = 'incompatible'; detail = 'Scanned item has a different SKU from the parent';
+    }
+  }
+  if (scanStatus === 'accepted' && session.expected_sku_code) {
     const { data: sku, error: skuError } = childData?.sku_id
       ? await admin.from('skus').select('sku_code').eq('company_id', context.companyId).eq('id', childData.sku_id).maybeSingle()
       : { data: null, error: null };
-    if (skuError || !sku || sku.sku_code !== session.expected_sku_code) { scanStatus = 'invalid'; detail = 'Scanned code belongs to a different or unlinked SKU'; }
+    if (skuError || (sku && sku.sku_code.toUpperCase() !== String(session.expected_sku_code).toUpperCase())) { scanStatus = 'incompatible'; detail = 'Scanned code belongs to a different SKU'; }
   }
   if (scanStatus === 'accepted') {
     const { data: prior } = await admin.from('aggregation_scan_events').select('id').eq('company_id', context.companyId).eq('session_id', sessionId).eq('code', code).eq('scan_status', 'accepted').maybeSingle();
@@ -46,6 +75,7 @@ export async function POST(req: Request, route: { params: Promise<{ sessionId: s
     code, packaging_level: scannedLevel, batch: body?.batch || childData?.batch || null,
     scan_status: scanStatus, detail, actor_id: context.handsetId ? null : context.userId, handset_id: context.handsetId || null,
   }).select('*').single();
+  await admin.from('aggregation_sessions').update({ updated_at: new Date().toISOString() }).eq('company_id', context.companyId).eq('id', sessionId).eq('status', 'open');
   if (error?.code === '23505') {
     const { data: racedReplay } = await admin.from('aggregation_scan_events').select('*').eq('company_id', context.companyId).eq('session_id', sessionId).eq('idempotency_key', idempotencyKey).maybeSingle();
     if (racedReplay) return NextResponse.json({ item: racedReplay, duplicate_request: true });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isShipmentHierarchyComplete, receivingEvent, shippingEvent } from './shipment';
+import { isEveryPalletHierarchyComplete, isShipmentHierarchyComplete, receivingEvent, shippingEvent } from './shipment';
 
 describe('shipment traceability', () => {
   it('rejects partial hierarchy before dispatch', () => {
@@ -15,6 +15,16 @@ describe('shipment traceability', () => {
     expect(dispatched.epcList).toEqual(['https://id.gs1.org/00/100000000000000018']);
     expect(dispatched['rxtrace:requestId']).toBe('R-1');
     expect(received.bizStep).toBe('urn:epcglobal:cbv:bizstep:receiving');
+  });
+
+  it('requires every selected pallet to have a complete hierarchy', () => {
+    expect(isEveryPalletHierarchyComplete(new Map([
+      ['full', { cartons: 1, boxes: 1, units: 1 }],
+      ['empty', { cartons: 0, boxes: 0, units: 0 }],
+    ]))).toBe(false);
+    expect(isEveryPalletHierarchyComplete(new Map([
+      ['full', { cartons: 1, boxes: 1, units: 1 }],
+    ]))).toBe(true);
   });
 
   it('rejects invalid pallet SSCCs', () => {

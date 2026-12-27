@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { phase1ScanContext, canUsePlant } from '@/lib/phase1/auth';
+import { mutationLevelForParent } from '@/lib/aggregation/session';
 
 export const runtime = 'nodejs';
 
@@ -21,9 +22,11 @@ export async function POST(_req: Request, route: { params: Promise<{ sessionId: 
   if (session.expected_child_count != null && children.length !== session.expected_child_count) {
     return NextResponse.json({ error: 'Scanned child count does not match expected quantity', expected: session.expected_child_count, scanned: children.length }, { status: 409 });
   }
-  const level = session.parent_level === 'box' ? 'unit' : session.parent_level;
-  const { error } = await admin.rpc('phase0_aggregate', {
+  const level = mutationLevelForParent(session.parent_level);
+  const { error } = await admin.rpc('phase1_aggregate_with_event', {
     p_company_id: context.companyId, p_level: level, p_parent_code: session.parent_code, p_child_codes: children,
+    p_action: 'ADD', p_reason: null, p_request_id: `aggregation-session:${session.id}`, p_actor_id: context.userId,
+    p_device_id: context.handsetId || null, p_plant_id: session.plant_id, p_event_time: new Date().toISOString(),
   });
   if (error) return NextResponse.json({ error: error.message.includes('ALREADY_AGGREGATED') ? 'One or more child codes are already assigned to another parent' : 'Aggregation could not be reconciled' }, { status: 409 });
   const { data: updated, error: updateError } = await admin.from('aggregation_sessions').update({ status: 'reconciled', completed_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('company_id', context.companyId).eq('id', sessionId).eq('status', 'open').select('*').maybeSingle();

@@ -2,6 +2,7 @@ import { Pool } from "pg";
 import { parseGS1 } from "@/lib/parseGS1";
 import { resolveCompanyIdFromRequest } from "@/lib/company/resolve";
 import { fail, ok } from "@/lib/api/response";
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -73,6 +74,82 @@ type TraceabilityRow = {
   boxes_in_pallet: number | null;
   units_in_pallet: number | null;
 };
+
+async function loadAllRows(makeQuery: (from: number, to: number) => any) {
+  const rows: any[] = [];
+  for (let offset = 0; ; offset += 1000) {
+    const { data, error } = await makeQuery(offset, offset + 999);
+    if (error) throw error;
+    const page = data || [];
+    rows.push(...page);
+    if (page.length < 1000) return rows;
+  }
+}
+
+async function loadTraceDetails(companyId: string, row: TraceabilityRow, identifiers: ExtractedIdentifiers) {
+  const admin = getSupabaseAdmin();
+  let unit: any = null;
+  let box: any = null;
+  let carton: any = null;
+  let pallet: any = null;
+  if (row.match_type === 'UNIT') {
+    const result = await admin.from('labels_units').select('*').eq('company_id', companyId).eq('serial', row.serial).maybeSingle();
+    unit = result.data;
+    if (unit?.box_id) box = (await admin.from('boxes').select('*').eq('company_id', companyId).eq('id', unit.box_id).maybeSingle()).data;
+  } else if (row.match_type === 'BOX') {
+    const query = admin.from('boxes').select('*').eq('company_id', companyId);
+    box = (await (row.box_id ? query.eq('id', row.box_id) : query.eq('sscc', identifiers.sscc || identifiers.raw)).maybeSingle()).data;
+  } else if (row.match_type === 'CARTON') {
+    const query = admin.from('cartons').select('*').eq('company_id', companyId);
+    carton = (await (row.carton_id ? query.eq('id', row.carton_id) : query.eq('sscc', identifiers.sscc || identifiers.raw)).maybeSingle()).data;
+  } else {
+    const query = admin.from('pallets').select('*').eq('company_id', companyId);
+    pallet = (await (row.pallet_id ? query.eq('id', row.pallet_id) : query.eq('sscc', identifiers.sscc || identifiers.raw)).maybeSingle()).data;
+  }
+  const cartonId = row.carton_id || box?.carton_id || null;
+  if (!carton && cartonId) carton = (await admin.from('cartons').select('*').eq('company_id', companyId).eq('id', cartonId).maybeSingle()).data;
+  const palletId = row.pallet_id || carton?.pallet_id || box?.pallet_id || null;
+  if (!pallet && palletId) pallet = (await admin.from('pallets').select('*').eq('company_id', companyId).eq('id', palletId).maybeSingle()).data;
+  const boxId = row.box_id || box?.id || null;
+  const currentCartonId = carton?.id || (row.match_type === 'CARTON' ? carton?.id : null);
+  let boxes: any[] = box ? [box] : [];
+  if (currentCartonId) boxes = await loadAllRows((from, to) => admin.from('boxes').select('*').eq('company_id', companyId).eq('carton_id', currentCartonId).range(from, to));
+  let cartons: any[] = carton ? [carton] : [];
+  if (pallet?.id) cartons = await loadAllRows((from, to) => admin.from('cartons').select('*').eq('company_id', companyId).eq('pallet_id', pallet.id).range(from, to));
+  if (pallet?.id) {
+    const palletCartonIds = cartons.map((item) => item.id);
+    boxes = palletCartonIds.length ? await loadAllRows((from, to) => admin.from('boxes').select('*').eq('company_id', companyId).in('carton_id', palletCartonIds).range(from, to)) : [];
+  }
+  const boxIds = [...new Set([...boxes.map((item) => item.id), ...(boxId ? [boxId] : [])])];
+  const units = row.match_type === 'UNIT' && unit ? [unit] : boxIds.length
+    ? await loadAllRows((from, to) => admin.from('labels_units').select('*').eq('company_id', companyId).in('box_id', boxIds).range(from, to))
+    : [];
+  const masterId = unit?.unit_sku_master_id || box?.unit_sku_master_id || carton?.unit_sku_master_id || pallet?.unit_sku_master_id || units[0]?.unit_sku_master_id;
+  const master = masterId ? (await admin.from('unit_sku_master').select('sku_code,gtin,batch,expiry').eq('company_id', companyId).eq('id', masterId).maybeSingle()).data : null;
+  const skuId = unit?.sku_id || box?.sku_id || carton?.sku_id || pallet?.sku_id || units[0]?.sku_id;
+  const sku = !master && skuId ? (await admin.from('skus').select('sku_code').eq('company_id', companyId).eq('id', skuId).maybeSingle()).data : null;
+  const ssccs = [box?.sscc, carton?.sscc, pallet?.sscc, ...boxes.map((item) => item.sscc), ...cartons.map((item) => item.sscc)].filter(Boolean);
+  const serials = units.map((item) => item.serial).filter(Boolean);
+  const shipments = pallet?.id
+    ? (await admin.from('shipment_pallets').select('shipment_id,shipments(id,shipment_number,status,destination_name)').eq('company_id', companyId).eq('pallet_id', pallet.id).order('added_at', { ascending: true })).data || []
+    : [];
+  const shipmentIds = new Set(shipments.map((item: any) => item.shipment_id));
+  const events = await loadAllRows((from, to) => admin.from('traceability_events').select('*').eq('company_id', companyId).order('event_time', { ascending: true }).range(from, to));
+  const timeline = events.filter((event) => {
+    const payload = event.payload || {};
+    if (event.shipment_id && shipmentIds.has(event.shipment_id)) return true;
+    if (ssccs.includes(payload['rxtrace:parentCode'])) return true;
+    const text = JSON.stringify(payload);
+    return [...ssccs, ...serials].some((code) => text.includes(String(code)));
+  });
+  return {
+    hierarchy: { unit, box, carton, pallet, boxes, cartons, units },
+    product: { sku_code: master?.sku_code || sku?.sku_code || null, gtin: master?.gtin || units[0]?.gtin || null, batch: master?.batch || units[0]?.batch || null, expiry: master?.expiry || units[0]?.expiry || null },
+    ssccs: [...new Set(ssccs)].map((value) => ({ value, ai00: `(00)${value}` })),
+    timeline,
+    shipments: shipments.map((item: any) => item.shipments).filter(Boolean),
+  };
+}
 
 function extractIdentifiers(input: string): ExtractedIdentifiers {
   const raw = String(input || "").trim();
@@ -366,8 +443,7 @@ export async function GET(req: Request) {
       return fail("CODE_NOT_FOUND", "CODE_NOT_FOUND", 404);
     }
 
-    return ok(
-      buildTraceability({
+    const trace = buildTraceability({
         ...row,
         units_in_box: toInt(row.units_in_box),
         boxes_in_carton: toInt(row.boxes_in_carton),
@@ -375,8 +451,11 @@ export async function GET(req: Request) {
         units_in_carton: toInt(row.units_in_carton),
         boxes_in_pallet: toInt(row.boxes_in_pallet),
         units_in_pallet: toInt(row.units_in_pallet),
-      })
-    );
+      });
+    let details: Awaited<ReturnType<typeof loadTraceDetails>> | null = null;
+    try { details = await loadTraceDetails(authCompanyId, row, identifiers); }
+    catch (detailError) { console.error('TRACE DETAIL ERROR:', detailError); }
+    return ok(details ? { ...trace, ...details } : { ...trace, trace_details_status: 'unavailable' });
   } catch (error: any) {
     console.error("TRACEABILITY ERROR:", error);
     return fail("INTERNAL_ERROR", error?.message ?? "Internal server error", 500);

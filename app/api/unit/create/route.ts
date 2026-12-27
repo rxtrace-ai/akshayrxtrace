@@ -14,6 +14,7 @@ import { UsageType } from '@/lib/entitlement/usageTypes';
 import { generateUnitSerial } from '@/lib/serial/unitSerial';
 import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } from '@/lib/user/idempotency';
 import { createCodeGenerationBatch, updateCodeGenerationBatch } from '@/lib/codeGeneration/batches';
+import { gs1DigitalLink } from '@/lib/epcis/v2';
 
 const MAX_UNITS_PER_REQUEST = 1000;
 const DB_INSERT_BATCH_SIZE = 1000;
@@ -499,6 +500,32 @@ async function generate(req: Request) {
         generated: rows.length,
       },
     });
+
+    if (codeMode === 'GS1') {
+      const requestId = `unit-commissioning:${batchLogId}`;
+      const eventTime = new Date().toISOString();
+      const payload = {
+        type: 'ObjectEvent', eventTime, eventTimeZoneOffset: '+00:00', action: 'ADD',
+        bizStep: 'urn:epcglobal:cbv:bizstep:commissioning', disposition: 'urn:epcglobal:cbv:disp:active',
+        epcList: rows.map((row) => gs1DigitalLink(String(gtinForStorage), row.serial)),
+        ilmd: { lotNumber: resolvedBatch, itemExpirationDate: resolvedExpiry },
+        'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': null,
+        'rxtrace:operatorId': user.id, 'rxtrace:requestId': requestId,
+      };
+      const { error: eventError } = await supabase.from('traceability_events').insert({
+        company_id: authCompanyId, event_type: 'commissioning', event_time: eventTime,
+        business_step: 'urn:epcglobal:cbv:bizstep:commissioning', disposition: 'urn:epcglobal:cbv:disp:active',
+        request_id: requestId, correlation_id: requestId, payload, created_by: user.id,
+      });
+      if (eventError) {
+        const { data: existing } = await supabase.from('traceability_events').select('id,payload').eq('company_id', authCompanyId).eq('event_type', 'commissioning').eq('request_id', requestId).maybeSingle();
+        const sameEpcs = Array.isArray((existing?.payload as any)?.epcList) && JSON.stringify((existing?.payload as any).epcList) === JSON.stringify(payload.epcList);
+        if (!existing || !sameEpcs) {
+          await rollbackGeneration();
+          throw new Error('Commissioning trace event could not be saved; generated labels were rolled back for a safe retry.');
+        }
+      }
+    }
 
     const response = successResponse({
       batch_no: batchNo,
