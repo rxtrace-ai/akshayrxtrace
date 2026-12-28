@@ -10,7 +10,7 @@ export async function GET(req: Request) {
   if (!plantId || !await canUsePlant(context, plantId)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
   const admin = getSupabaseAdmin();
   const query = admin.from('plant_production_lines')
-    .select('id,company_id,plant_id,name,line_code,description,is_active,packaging_capability,default_label_template,default_printer_profile_id,timezone,created_at,updated_at').eq('company_id', context.companyId).eq('plant_id', plantId)
+    .select('id,company_id,plant_id,name,line_code,description,is_active,created_at,updated_at').eq('company_id', context.companyId).eq('plant_id', plantId)
     .order('name').limit(500);
   const { data, error } = lineId ? await query.eq('id', lineId) : await query;
   if (error) return NextResponse.json({ error: 'Unable to load production lines' }, { status: 500 });
