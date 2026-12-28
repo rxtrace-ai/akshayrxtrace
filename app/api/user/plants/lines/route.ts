@@ -49,10 +49,29 @@ export async function POST(req: Request) {
   const body = await req.json().catch(() => null);
   const plantId = String(body?.plant_id || '');
   const name = String(body?.name || '').trim();
-  if (!plantId || !name || name.length > 120 || !await canUsePlant(context, plantId)) return NextResponse.json({ error: 'Select a company plant and enter a line name' }, { status: 400 });
-  const { data, error } = await getSupabaseAdmin().from('plant_production_lines')
-    .insert({ company_id: context.companyId, plant_id: plantId, name, line_code: body?.line_code ? String(body.line_code).trim() : null, description: body?.description ? String(body.description).trim() : null, packaging_capability: Array.isArray(body?.packaging_capability) ? body.packaging_capability : [] }).select('*').single();
-  if (error) return NextResponse.json({ error: error.code === '23505' ? 'Production line already exists for this plant' : 'Unable to save production line' }, { status: error.code === '23505' ? 409 : 500 });
+  const lineCode = String(body?.line_code || '').trim();
+  const description = body?.description ? String(body.description).trim() : null;
+  if (!plantId) return NextResponse.json({ error: 'Select a plant before adding a production line.' }, { status: 400 });
+  if (!name || name.length > 120) return NextResponse.json({ error: 'Enter a line name with 1 to 120 characters.' }, { status: 400 });
+  if (!lineCode || lineCode.length > 64) return NextResponse.json({ error: 'Enter a line code with 1 to 64 characters.' }, { status: 400 });
+
+  const admin = getSupabaseAdmin();
+  const { data: plant, error: plantError } = await admin.from('plants').select('id,status')
+    .eq('id', plantId).eq('company_id', context.companyId).maybeSingle();
+  if (plantError) return NextResponse.json({ error: 'Unable to verify plant access.' }, { status: 500 });
+  if (!plant) return NextResponse.json({ error: 'Plant not found in your company.' }, { status: 404 });
+  if (plant.status !== 'active') return NextResponse.json({ error: 'Activate this plant before adding a production line.' }, { status: 409 });
+  if (!await canUsePlant(context, plantId)) return NextResponse.json({ error: 'You do not have permission to manage production lines for this plant.' }, { status: 403 });
+
+  const { data, error } = await admin.from('plant_production_lines')
+    .insert({ company_id: context.companyId, plant_id: plantId, name, line_code: lineCode, description, is_active: body?.is_active !== false })
+    .select('*').single();
+  if (error) {
+    return NextResponse.json(
+      { error: error.code === '23505' ? 'That line code is already used at this plant.' : 'Unable to save the production line.' },
+      { status: error.code === '23505' ? 409 : 500 },
+    );
+  }
   return NextResponse.json({ item: data }, { status: 201 });
 }
 
@@ -65,7 +84,8 @@ export async function PATCH(req: Request) {
   const name = body?.name === undefined ? undefined : String(body.name).trim();
   if (!id || (name !== undefined && (!name || name.length > 120))) return NextResponse.json({ error: 'Invalid production line' }, { status: 400 });
   const admin = getSupabaseAdmin();
-  const { data: existing } = await admin.from('plant_production_lines').select('id,plant_id').eq('company_id', context.companyId).eq('id', id).maybeSingle();
+  const { data: existing, error: existingError } = await admin.from('plant_production_lines').select('id,plant_id').eq('company_id', context.companyId).eq('id', id).maybeSingle();
+  if (existingError) return NextResponse.json({ error: 'Unable to verify production-line access.' }, { status: 500 });
   if (!existing) return NextResponse.json({ error: 'Production line not found' }, { status: 404 });
   if (!await canUseLine(context, existing.plant_id, id)) return NextResponse.json({ error: 'Production line access denied' }, { status: 403 });
   if (body?.default_printer_profile_id) {
@@ -73,10 +93,13 @@ export async function PATCH(req: Request) {
     if (printerError) return NextResponse.json({ error: 'Unable to validate printer profile' }, { status: 500 });
     if (!printer || printer.plant_id !== existing.plant_id || (printer.production_line_id && printer.production_line_id !== id)) return NextResponse.json({ error: 'Printer profile must belong to the same plant and line' }, { status: 400 });
   }
-  const patch = { ...(name === undefined ? {} : { name }), ...(body?.line_code === undefined ? {} : { line_code: body.line_code ? String(body.line_code).trim() : null }), ...(body?.description === undefined ? {} : { description: body.description ? String(body.description).trim() : null }), ...(Array.isArray(body?.packaging_capability) ? { packaging_capability: body.packaging_capability } : {}), ...(body?.default_label_template === undefined ? {} : { default_label_template: body.default_label_template || null }), ...(body?.default_printer_profile_id === undefined ? {} : { default_printer_profile_id: body.default_printer_profile_id || null }), ...(body?.timezone === undefined ? {} : { timezone: body.timezone || null }), ...(typeof body?.is_active === 'boolean' ? { is_active: body.is_active } : {}), updated_at: new Date().toISOString() };
+  const lineCode = body?.line_code === undefined ? undefined : String(body.line_code || '').trim();
+  if (name !== undefined && !name) return NextResponse.json({ error: 'Line name is required.' }, { status: 400 });
+  if (lineCode !== undefined && (!lineCode || lineCode.length > 64)) return NextResponse.json({ error: 'Line code must contain 1 to 64 characters.' }, { status: 400 });
+  const patch = { ...(name === undefined ? {} : { name }), ...(lineCode === undefined ? {} : { line_code: lineCode }), ...(body?.description === undefined ? {} : { description: body.description ? String(body.description).trim() : null }), ...(typeof body?.is_active === 'boolean' ? { is_active: body.is_active } : {}), updated_at: new Date().toISOString() };
   const { data, error } = await admin.from('plant_production_lines').update(patch)
     .eq('company_id', context.companyId).eq('id', id).select('*').maybeSingle();
-  if (error) return NextResponse.json({ error: 'Unable to update production line' }, { status: 500 });
+  if (error) return NextResponse.json({ error: error.code === '23505' ? 'That line code is already used at this plant.' : 'Unable to update production line' }, { status: error.code === '23505' ? 409 : 500 });
   if (!data) return NextResponse.json({ error: 'Production line not found' }, { status: 404 });
   return NextResponse.json({ item: data });
 }

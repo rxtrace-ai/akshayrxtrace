@@ -30,7 +30,7 @@ type PlantSummary = {
   blocked?: boolean;
   reason?: string | null;
 };
-type LineRow = { id: string; plant_id: string; name: string; line_code?: string | null; is_active: boolean; printer_count?: number; assigned_user_count?: number };
+type LineRow = { id: string; plant_id: string; name: string; line_code: string; description?: string | null; is_active: boolean; printer_count?: number; assigned_user_count?: number };
 type LineDetails = LineRow & { assigned_users: Array<{ seats?: { full_name?: string | null; email?: string | null; role?: string | null } | null }>; printer_profiles: Array<{ id: string; printer_name: string; model?: string | null; is_active: boolean }> };
 
 export default function DashboardPlantsPage() {
@@ -56,47 +56,85 @@ export default function DashboardPlantsPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [linePlantId, setLinePlantId] = useState("");
-  const [lines, setLines] = useState<LineRow[]>([]);
   const [linesByPlant, setLinesByPlant] = useState<Record<string, LineRow[]>>({});
-  const [lineName, setLineName] = useState("");
-  const [lineCode, setLineCode] = useState("");
+  const [lineFormOpen, setLineFormOpen] = useState(false);
+  const [lineFormPlantId, setLineFormPlantId] = useState("");
+  const [lineFormError, setLineFormError] = useState("");
+  const [lineForm, setLineForm] = useState({ name: "", line_code: "", description: "", is_active: true });
   const [editingLineId, setEditingLineId] = useState("");
   const [lineDetails, setLineDetails] = useState<LineDetails | null>(null);
 
   const fetchLines = useCallback(async (plantId: string) => {
-    if (!plantId) { setLines([]); return; }
+    if (!plantId) return [];
     const res = await fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plantId)}`);
-    const body = await res.json();
-    if (!res.ok) throw new Error(body.error || 'Unable to load production lines');
-    setLines(body.items || []);
-    setLinesByPlant((previous) => ({ ...previous, [plantId]: body.items || [] }));
+    const body = await readPayload(res);
+    if (!res.ok) {
+      console.error("[Plant Management] production-line list failed", { plantId, status: res.status, body });
+      throw new Error(res.status === 403 ? 'You do not have permission to view production lines for this plant.' : getApiErrorMessage(body, 'Unable to load production lines'));
+    }
+    const items = Array.isArray(body.items) ? body.items as LineRow[] : [];
+    setLinesByPlant((previous) => ({ ...previous, [plantId]: items }));
+    return items;
   }, []);
-  useEffect(() => { fetchLines(linePlantId).catch((err) => setError(err.message)); }, [linePlantId, fetchLines]);
-  async function saveLine() {
-    if (!linePlantId || !lineName.trim()) return;
-    setSaving(true); setError('');
+  function openLineForm(plant: PlantRow, line?: LineRow) {
+    setLineFormPlantId(plant.id);
+    setEditingLineId(line?.id || '');
+    setLineForm({ name: line?.name || '', line_code: line?.line_code || '', description: line?.description || '', is_active: line?.is_active ?? true });
+    setLineFormError('');
+    setLineFormOpen(true);
+  }
+  async function saveLine(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!lineFormPlantId) return;
+    if (!lineForm.name.trim() || !lineForm.line_code.trim()) {
+      setLineFormError('Line name and line code are required.');
+      return;
+    }
+    setSaving(true); setLineFormError('');
     try {
-      const response = await fetch('/api/user/plants/lines', { method:editingLineId ? 'PATCH' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(editingLineId ? { id:editingLineId, name:lineName.trim(), line_code:lineCode.trim() || null } : { plant_id:linePlantId, name:lineName.trim(), line_code:lineCode.trim() || null }) });
-      const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to save line');
-      setLineName(''); setLineCode(''); setEditingLineId(''); setMessage(`Production line ${body.item.name} saved.`); await fetchLines(linePlantId);
-    } catch (err: any) { setError(err.message || 'Unable to save line'); }
+      const response = await fetch('/api/user/plants/lines', {
+        method: editingLineId ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(editingLineId
+          ? { id: editingLineId, name: lineForm.name.trim(), line_code: lineForm.line_code.trim(), description: lineForm.description.trim() || null, is_active: lineForm.is_active }
+          : { plant_id: lineFormPlantId, name: lineForm.name.trim(), line_code: lineForm.line_code.trim(), description: lineForm.description.trim() || null, is_active: lineForm.is_active }),
+      });
+      const body = await readPayload(response);
+      if (!response.ok) {
+        console.error('[Plant Management] production-line save failed', { plantId: lineFormPlantId, status: response.status, body });
+        throw new Error(response.status === 403 ? 'You do not have permission to manage production lines for this plant.' : getApiErrorMessage(body, 'Unable to save production line'));
+      }
+      await fetchLines(lineFormPlantId);
+      setLineFormOpen(false);
+      setEditingLineId('');
+      setMessage(`Production line ${body.item?.name || lineForm.name.trim()} saved.`);
+    } catch (err: any) {
+      setLineFormError(typeof err?.message === 'string' ? err.message : 'Unable to save production line');
+    }
     finally { setSaving(false); }
   }
   async function setLineActive(line: LineRow) {
     setSaving(true); setError('');
     try {
       const response = await fetch('/api/user/plants/lines', { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ id:line.id, is_active:!line.is_active }) });
-      const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to update line');
+      const body = await readPayload(response);
+      if (!response.ok) {
+        console.error('[Plant Management] production-line status update failed', { plantId: line.plant_id, lineId: line.id, status: response.status, body });
+        throw new Error(response.status === 403 ? 'You do not have permission to manage production lines for this plant.' : getApiErrorMessage(body, 'Unable to update production line'));
+      }
       await fetchLines(line.plant_id);
-    } catch (err: any) { setError(err.message || 'Unable to update line'); }
+      setMessage(`Production line ${line.name} ${line.is_active ? 'deactivated' : 'activated'}.`);
+    } catch (err: any) { setError(err.message || 'Unable to update production line'); }
     finally { setSaving(false); }
   }
   async function showLineDetails(line: LineRow) {
     try {
       const response = await fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(line.plant_id)}&line_id=${encodeURIComponent(line.id)}`);
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error || 'Unable to load line details');
+      const body = await readPayload(response);
+      if (!response.ok) {
+        console.error('[Plant Management] production-line details failed', { plantId: line.plant_id, lineId: line.id, status: response.status, body });
+        throw new Error(response.status === 403 ? 'You do not have permission to view this production line.' : getApiErrorMessage(body, 'Unable to load line details'));
+      }
       setLineDetails(body.item);
     } catch (err: any) { setError(err.message || 'Unable to load line details'); }
   }
@@ -119,11 +157,15 @@ export default function DashboardPlantsPage() {
       }
       const plantRows = Array.isArray(payload.plants) ? payload.plants : [];
       setPlants(plantRows);
-      const lineResults = await Promise.all(plantRows.map(async (plant: PlantRow) => {
+      const activePlantRows = plantRows.filter((plant: PlantRow) => plant.status === 'active');
+      const lineResults = await Promise.all(activePlantRows.map(async (plant: PlantRow) => {
         const response = await fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plant.id)}`, { cache: 'no-store' });
-        const linePayload = await response.json();
-        if (!response.ok) throw new Error(linePayload.error || 'Unable to load plant production lines');
-        return [plant.id, linePayload.items || []] as const;
+        const linePayload = await readPayload(response);
+        if (!response.ok) {
+          console.error('[Plant Management] production-line list failed', { plantId: plant.id, status: response.status, body: linePayload });
+          throw new Error(response.status === 403 ? `You do not have permission to view production lines for ${plant.name}.` : getApiErrorMessage(linePayload, 'Unable to load plant production lines'));
+        }
+        return [plant.id, Array.isArray(linePayload.items) ? linePayload.items : []] as const;
       }));
       setLinesByPlant(Object.fromEntries(lineResults));
       const activeCount = payload.summary?.active ?? plantRows.filter((p: any) => p?.status === "active").length;
@@ -268,7 +310,7 @@ export default function DashboardPlantsPage() {
                   {plants.map((plant) => (
                     <tr key={plant.id} className="border-t border-gray-100">
                       <td className="px-2 py-2">{plant.name}<div className="text-xs text-gray-500">{plant.plant_code || 'No code'} · {plant.timezone || 'Timezone not set'}</div><Badge className={plant.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-700'}>{plant.status}</Badge></td>
-                      <td className="px-2 py-2 align-top"><div className="space-y-1">{(linesByPlant[plant.id] || []).length ? (linesByPlant[plant.id] || []).map((line) => <div key={line.id} className="text-xs"><span className="font-medium">{line.name}</span>{line.line_code ? ` · ${line.line_code}` : ''}<span className="text-gray-500"> · {line.is_active ? 'Active' : 'Inactive'} · {line.printer_count || 0} printers · {line.assigned_user_count || 0} users</span></div>) : <span className="text-xs text-gray-500">No production lines</span>}<Button size="sm" variant="outline" onClick={() => setLinePlantId(plant.id)}>Manage lines</Button></div></td>
+                      <td className="px-2 py-2 align-top">{plant.status === 'active' ? <div className="space-y-1"><span className="text-xs text-gray-600">{(linesByPlant[plant.id] || []).length} line(s)</span><Button size="sm" variant="outline" onClick={() => openLineForm(plant)}>Add Production Line</Button></div> : <span className="text-xs text-gray-500">Activate plant to manage lines</span>}</td>
                       <td className="px-2 py-2">
                         {plant.street_address}, {plant.city_state}
                       </td>
@@ -290,14 +332,18 @@ export default function DashboardPlantsPage() {
         </CardContent>
       </Card>
 
-      {linePlantId && <Card>
-        <CardHeader><CardTitle>Production lines · {plants.find((plant) => plant.id === linePlantId)?.name}</CardTitle></CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex flex-wrap gap-2"><Input aria-label="Production line name" placeholder="Line name" value={lineName} onChange={(event) => setLineName(event.target.value)} /><Input aria-label="Production line code" placeholder="Line code (optional)" value={lineCode} onChange={(event) => setLineCode(event.target.value)} /><Button disabled={saving || !lineName.trim()} onClick={() => void saveLine()}>{editingLineId ? 'Save line' : 'Add Production Line'}</Button>{editingLineId && <Button variant="ghost" onClick={() => { setEditingLineId(''); setLineName(''); setLineCode(''); }}>Cancel edit</Button>}</div>
-          {lines.map((line) => <div key={line.id} className="flex flex-wrap items-center justify-between gap-2 border-b py-2"><span>{line.name}{line.line_code ? ` · ${line.line_code}` : ''}<span className="ml-2 text-xs text-gray-500">{line.is_active ? 'Active' : 'Inactive'} · {line.printer_count || 0} printers · {line.assigned_user_count || 0} users</span></span><div className="flex gap-2"><Button variant="outline" size="sm" disabled={saving} onClick={() => { setEditingLineId(line.id); setLineName(line.name); setLineCode(line.line_code || ''); }}>Edit</Button><Button variant="outline" size="sm" disabled={saving} onClick={() => void setLineActive(line)}>{line.is_active ? 'Deactivate' : 'Activate'}</Button><Button variant="outline" size="sm" onClick={() => void showLineDetails(line)}>View users and printers</Button></div></div>)}
-          {!lines.length && <p className="text-sm text-gray-500">No production lines configured for this plant.</p>}
-        </CardContent>
-      </Card>}
+      {plants.filter((plant) => plant.status === 'active').map((plant) => {
+        const plantLines = linesByPlant[plant.id] || [];
+        return <Card key={`lines-${plant.id}`}>
+          <CardHeader className="flex flex-row items-center justify-between gap-3"><CardTitle>Production Lines · {plant.name}</CardTitle><Button size="sm" onClick={() => openLineForm(plant)}>Add Production Line</Button></CardHeader>
+          <CardContent className="space-y-2">
+            {plantLines.length === 0 ? <p className="text-sm text-gray-500">No production lines yet</p> : plantLines.map((line) => <div key={line.id} className="flex flex-wrap items-center justify-between gap-3 border-b py-2 last:border-0"><div><div className="font-medium">{line.name} <span className="text-sm font-normal text-gray-500">({line.line_code})</span></div><div className="text-xs text-gray-500">{line.is_active ? 'Active' : 'Inactive'} · {line.printer_count || 0} printers · {line.assigned_user_count || 0} assigned users</div>{line.description && <p className="mt-1 text-xs text-gray-500">{line.description}</p>}</div><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => openLineForm(plant, line)}>Edit</Button><Button size="sm" variant="outline" disabled={saving} onClick={() => void setLineActive(line)}>{line.is_active ? 'Deactivate' : 'Activate'}</Button><Button size="sm" variant="outline" onClick={() => void showLineDetails(line)}>View users and printers</Button></div></div>)}
+            {plantLines.length === 0 && <Button size="sm" variant="outline" onClick={() => openLineForm(plant)}>Add Production Line</Button>}
+          </CardContent>
+        </Card>;
+      })}
+
+      {lineFormOpen && <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4"><div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-lg"><div className="flex items-center justify-between"><h2 className="text-xl font-semibold">{editingLineId ? 'Edit Production Line' : 'Add Production Line'}</h2><Button variant="ghost" type="button" onClick={() => setLineFormOpen(false)}>Close</Button></div><p className="mt-1 text-sm text-gray-500">{plants.find((plant) => plant.id === lineFormPlantId)?.name}</p><form className="mt-5 space-y-4" onSubmit={saveLine}><div className="space-y-1"><label className="text-sm font-medium">Line name</label><Input aria-label="Line name" value={lineForm.name} onChange={(event) => setLineForm((previous) => ({ ...previous, name: event.target.value }))} required maxLength={120} /></div><div className="space-y-1"><label className="text-sm font-medium">Line code</label><Input aria-label="Line code" value={lineForm.line_code} onChange={(event) => setLineForm((previous) => ({ ...previous, line_code: event.target.value }))} required maxLength={64} /></div><div className="space-y-1"><label className="text-sm font-medium">Description (optional)</label><Textarea aria-label="Line description" value={lineForm.description} onChange={(event) => setLineForm((previous) => ({ ...previous, description: event.target.value }))} rows={3} /></div><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={lineForm.is_active} onChange={(event) => setLineForm((previous) => ({ ...previous, is_active: event.target.checked }))} />Active</label>{lineFormError && <p role="alert" className="text-sm text-red-600">{lineFormError}</p>}<div className="flex justify-end gap-2"><Button type="button" variant="ghost" onClick={() => setLineFormOpen(false)}>Cancel</Button><Button type="submit" disabled={saving}>{saving ? 'Saving...' : editingLineId ? 'Save Production Line' : 'Create Production Line'}</Button></div></form></div></div>}
 
       {lineDetails && <Card><CardHeader><CardTitle>{lineDetails.name} · assigned users and printer profiles</CardTitle></CardHeader><CardContent className="grid gap-4 md:grid-cols-2"><div><h3 className="mb-2 font-medium">Assigned users</h3>{lineDetails.assigned_users.length ? lineDetails.assigned_users.map((assignment, index) => <div className="border-b py-1 text-sm" key={`${assignment.seats?.email || index}`}>{assignment.seats?.full_name || assignment.seats?.email || 'User'}{assignment.seats?.role ? ` · ${assignment.seats.role}` : ''}</div>) : <p className="text-sm text-gray-500">No users assigned.</p>}</div><div><h3 className="mb-2 font-medium">Printer profiles</h3>{lineDetails.printer_profiles.length ? lineDetails.printer_profiles.map((printer) => <div className="border-b py-1 text-sm" key={printer.id}>{printer.printer_name}{printer.model ? ` · ${printer.model}` : ''} · {printer.is_active ? 'Active' : 'Inactive'}</div>) : <p className="text-sm text-gray-500">No printer profiles assigned.</p>}</div><Button variant="ghost" onClick={() => setLineDetails(null)}>Close details</Button></CardContent></Card>}
 

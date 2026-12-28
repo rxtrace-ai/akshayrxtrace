@@ -15,6 +15,12 @@ describe('Phase 4.1 enterprise UI and authorization wiring', () => {
     expect(page).toContain('printer_count');
     expect(page).toContain('assigned_user_count');
     expect(page).toContain('line_code');
+    expect(page).toContain('lineFormOpen &&');
+    expect(page).toContain('onClick={() => openLineForm(plant)}');
+    expect(page).toContain('No production lines yet');
+    expect(page).toContain('await fetchLines(lineFormPlantId)');
+    expect(page).toContain('console.error(\'[Plant Management] production-line save failed\'');
+    expect(page).toContain('required maxLength={64}');
   });
 
   it('shows seat roles and plant/line assignment controls', () => {
