@@ -170,7 +170,7 @@ export default function DashboardPlantsPage() {
       const res = await fetch("/api/user/plants", {
         method: editingPlantId ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingPlantId ? { ...form, id: editingPlantId, address: form.street_address } : form),
+        body: JSON.stringify(editingPlantId ? { ...form, id: editingPlantId } : form),
       });
       const payload = await readPayload(res);
       if (!res.ok) {

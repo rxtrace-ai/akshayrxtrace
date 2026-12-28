@@ -6,7 +6,13 @@ import { resolveCompanyForUser } from "@/lib/company/resolve";
 import { getPlantEntitlement } from "@/lib/plants/entitlement";
 
 const PLANT_FIELDS =
-  "id, name, plant_code, street_address, city_state, address, city, state, country, timezone, contact_name, contact_email, contact_phone, location_description, status, activated_at, created_at, updated_at";
+  "id, company_id, name, plant_code, street_address, city_state, timezone, contact_email, location_description, status, activated_at, created_at, updated_at";
+
+const optionalText = (value: unknown) => {
+  if (value === undefined || value === null) return null;
+  const normalized = String(value).trim();
+  return normalized || null;
+};
 
 export async function GET() {
   const supabase = await supabaseServer();
@@ -71,6 +77,9 @@ export async function POST(req: Request) {
   const street_address = String(body.street_address || "").trim();
   const city_state = String(body.city_state || "").trim();
   const location_description = String(body.location_description || "").trim();
+  const plant_code = optionalText(body.plant_code);
+  const timezone = optionalText(body.timezone);
+  const contact_email = optionalText(body.contact_email);
 
   if (!name || !street_address || !city_state) {
     return apiJson({ error: "Missing required fields" }, { status: 400 });
@@ -103,7 +112,24 @@ export async function POST(req: Request) {
   }
 
   const rpcPayload = Array.isArray(data) ? data[0] : data;
-  return apiJson(rpcPayload ?? { success: true });
+  const createdPlant = rpcPayload?.plant;
+  if (!createdPlant?.id) return apiJson(rpcPayload ?? { success: true });
+
+  const { data: plant, error: metadataError } = await getSupabaseAdmin()
+    .from("plants")
+    .update({ plant_code, timezone, contact_email })
+    .eq("company_id", resolved.companyId)
+    .eq("id", createdPlant.id)
+    .select(PLANT_FIELDS)
+    .maybeSingle();
+
+  if (metadataError) {
+    return apiJson(
+      { error: metadataError.code === "23505" ? "Plant code already exists in this company" : "Unable to save plant details" },
+      { status: metadataError.code === "23505" ? 409 : 500 },
+    );
+  }
+  return apiJson({ ...rpcPayload, plant: plant ?? createdPlant });
 }
 
 export async function PATCH(req: Request) {
@@ -118,8 +144,11 @@ export async function PATCH(req: Request) {
   if (!id || (name !== undefined && !name)) return apiJson({ error: 'Plant ID and a valid name are required' }, { status: 400 });
   const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
   if (name !== undefined) patch.name = name;
-  for (const key of ['plant_code','address','city','state','country','timezone','contact_name','contact_email','contact_phone','street_address','city_state','location_description'] as const) {
-    if (body[key] !== undefined) patch[key] = body[key] ? String(body[key]).trim() : null;
+  for (const key of ['plant_code', 'timezone', 'contact_email', 'street_address', 'city_state', 'location_description'] as const) {
+    if (body[key] !== undefined) patch[key] = optionalText(body[key]);
+  }
+  if (patch.street_address === null || patch.city_state === null) {
+    return apiJson({ error: 'Complete address and city/state are required' }, { status: 400 });
   }
   const { data, error } = await getSupabaseAdmin().from('plants').update(patch).eq('company_id', resolved.companyId).eq('id', id).select(PLANT_FIELDS).maybeSingle();
   if (error) return apiJson({ error: error.code === '23505' ? 'Plant code already exists in this company' : 'Unable to update plant' }, { status: error.code === '23505' ? 409 : 500 });
