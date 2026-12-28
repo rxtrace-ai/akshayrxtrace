@@ -92,8 +92,16 @@ export function validateEpcisEvents(events: EpcisEvent[]) {
   const errors: Array<{ index: number; message: string }> = [];
   events.forEach((event, index) => {
     if (!event.type || !event.eventTime) errors.push({ index, message: 'Event type and event time are required' });
+    if (event.eventTime && Number.isNaN(new Date(event.eventTime).getTime())) errors.push({ index, message: 'Event time must be a valid ISO timestamp.' });
     if (!['ObjectEvent', 'AggregationEvent', 'TransactionEvent', 'TransformationEvent'].includes(event.type)) {
       errors.push({ index, message: `Unsupported EPCIS event type: ${event.type}` });
+    }
+    if (['ObjectEvent','TransactionEvent'].includes(event.type) && (!Array.isArray(event.epcList) || event.epcList.length === 0)) errors.push({ index, message: `${event.type} requires at least one EPC in epcList.` });
+    if (event.type === 'ObjectEvent' && !['ADD','OBSERVE','DELETE'].includes(String(event.action || ''))) errors.push({ index, message: 'ObjectEvent action must be ADD, OBSERVE, or DELETE.' });
+    if (event.type === 'AggregationEvent') {
+      if (!event.parentID) errors.push({ index, message: 'AggregationEvent requires a parentID.' });
+      if (!Array.isArray(event.childEPCs) || event.childEPCs.length === 0) errors.push({ index, message: 'AggregationEvent requires at least one child EPC.' });
+      if (!['ADD','OBSERVE','DELETE'].includes(String(event.action || ''))) errors.push({ index, message: 'AggregationEvent action must be ADD, OBSERVE, or DELETE.' });
     }
   });
   return { valid: errors.length === 0, errors };

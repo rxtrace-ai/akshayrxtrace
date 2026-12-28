@@ -40,6 +40,7 @@ const MENU = [
   { label: "Handsets", path: "/dashboard/handsets", icon: Smartphone },
   { label: "Scan Logs", path: "/dashboard/scans", icon: ScanLine },
   { label: "Regulatory Submissions", path: "/dashboard/reports/regulatory-submissions", icon: Globe2 },
+  { label: "Kenya / TrustTags Exchange", path: "/dashboard/kenya-trusttags", icon: Globe2 },
   { label: "Print Center", path: "/dashboard/operations/print-center", icon: Printer },
   { label: "Reports", path: "/dashboard/audit", icon: FileText },
   { label: "Help & Support", path: "/dashboard/help", icon: HelpCircle },

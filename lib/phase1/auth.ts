@@ -20,7 +20,7 @@ const ROLE_ALIASES: Record<string, EnterpriseRole> = {
 const ROLE_PERMISSIONS: Record<EnterpriseRole, EnterprisePermission[]> = {
   company_admin: ['sku.view','sku.manage','codes.generate','sscc.generate','aggregation.perform','aggregation.deaggregate','shipment.create','shipment.dispatch','shipment.receive','print.execute','print.manage','plants.manage','lines.manage','seats.manage','audit.view','export.epcis','export.reports','regulatory.manage'],
   plant_manager: ['sku.view','codes.generate','sscc.generate','aggregation.perform','aggregation.deaggregate','shipment.create','shipment.dispatch','shipment.receive','print.execute','print.manage','lines.manage','audit.view','export.epcis','export.reports'],
-  line_supervisor: ['sku.view','codes.generate','sscc.generate','aggregation.perform','aggregation.deaggregate','shipment.create','print.execute','print.manage','audit.view','export.reports'],
+  line_supervisor: ['sku.view','codes.generate','sscc.generate','aggregation.perform','aggregation.deaggregate','shipment.create','print.execute','print.manage','audit.view','export.epcis','export.reports'],
   operator: ['sku.view','codes.generate','sscc.generate','aggregation.perform','shipment.create','print.execute'],
   auditor: ['sku.view','audit.view','export.epcis','export.reports'],
 };
