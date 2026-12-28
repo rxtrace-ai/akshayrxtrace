@@ -21,6 +21,8 @@ type MockDb = {
 let currentUser: MockUser | null = null;
 let db: MockDb;
 let rpcFailure: string | null = null;
+let entitlementRemaining = 5;
+let entitlementState = "ACTIVE";
 
 class QueryBuilder {
   private filters: Array<(row: any) => boolean> = [];
@@ -122,6 +124,9 @@ function createMockClient() {
       return qb;
     },
     rpc: async (name: string, params: Record<string, any>) => {
+      if (name === "get_company_entitlement_snapshot") {
+        return { data: { state: entitlementState, limits: { seat: 5 }, remaining: { seat: entitlementRemaining } }, error: null };
+      }
       if (name === "create_seat_invitation_atomic") {
         if (rpcFailure) return { data: null, error: new Error(rpcFailure) };
         const seatId = "seat-1";
@@ -235,6 +240,8 @@ describe("invite -> profile -> seat integration guard", () => {
       lines: [{ id: "line-1", company_id: "company-1", plant_id: "plant-1", is_active: true, name: "Line A" }],
     };
     rpcFailure = null;
+    entitlementRemaining = 5;
+    entitlementState = "ACTIVE";
     currentUser = null;
   });
 
@@ -257,6 +264,17 @@ describe("invite -> profile -> seat integration guard", () => {
     const quota = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
     expect(quota.status).toBe(403);
     expect(await quota.json()).toMatchObject({ error: "Seat quota exceeded" });
+  });
+
+  it("checks the authenticated company's remaining seat quota before creating an invitation", async () => {
+    const { POST } = await import("@/app/api/admin/seats/invite/route");
+    currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
+    entitlementRemaining = 1;
+    db.seats.push({ id: "pending-1", company_id: db.companyId, status: "pending" });
+    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: "Seat quota exceeded" });
+    expect(db.seats).toHaveLength(1);
   });
 
   it("denies invitations from users without company seat permission", async () => {

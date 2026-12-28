@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { readableApiError } from "@/lib/api/error-message";
 
 const root = process.cwd();
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -24,6 +25,8 @@ describe("Seat Management invitation workflow", () => {
     expect(route).toContain("Permission denied");
     expect(route).toContain("Seat quota exceeded");
     expect(route).toContain("Duplicate invitation");
+    expect(route).toContain('admin.rpc("get_company_entitlement_snapshot"');
+    expect(route).toContain("resolved.companyId");
     expect(route).toContain('.eq("company_id", resolved.companyId).in("id", plantIds)');
     expect(route).toContain('.eq("company_id", resolved.companyId).in("id", lineIds)');
     expect(route).toContain('admin.rpc("create_seat_invitation_atomic"');
@@ -35,8 +38,9 @@ describe("Seat Management invitation workflow", () => {
     expect(page).toContain("payload.invitationLink || null");
     expect(page).toContain('setSuccess("Invitation sent successfully.")');
     expect(page).toContain("await fetchData();\n      setModalOpen(false);");
-    expect(page).toContain("function readableError(error: unknown");
-    expect(page).not.toContain("String(err)");
+    expect(page).toContain("readableApiError(payload,");
+    expect(readableApiError({ error: { message: "Seat quota exceeded" } })).toBe("Seat quota exceeded");
+    expect(readableApiError({ error: { code: "PGRST500" } })).toBe("Unable to send invitation");
   });
 
   it("keeps the atomic invitation and token flow while accepting unassigned seats", () => {

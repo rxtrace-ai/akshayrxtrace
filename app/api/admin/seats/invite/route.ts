@@ -9,12 +9,12 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function roleForRpc(role: string) {
   if (role === "company_admin") return "admin";
-  if (role === "auditor") return "viewer";
-  if (role === "plant_manager" || role === "line_supervisor") return "operator";
+  if (role === "viewer") return "auditor";
   return role;
 }
 
 export async function POST(req: Request) {
+  try {
   const supabase = await supabaseServer();
   const { data: { user }, error: authError } = await supabase.auth.getUser();
   if (authError || !user) return apiJson({ success: false, error: "Permission denied" }, { status: 401 });
@@ -66,6 +66,29 @@ export async function POST(req: Request) {
     }
   }
 
+  const { data: entitlementRaw, error: entitlementError } = await admin.rpc("get_company_entitlement_snapshot", {
+    p_company_id: resolved.companyId,
+    p_at: new Date().toISOString(),
+  });
+  if (entitlementError) {
+    console.error("Seat invitation entitlement lookup failed", { companyId: resolved.companyId, error: entitlementError });
+    return apiJson({ success: false, error: "Database error" }, { status: 500 });
+  }
+  const entitlement = Array.isArray(entitlementRaw) ? entitlementRaw[0] : entitlementRaw;
+  const { data: countedSeats, error: pendingSeatError } = await admin.from("seats").select("id,status,normalized_email")
+    .eq("company_id", resolved.companyId).in("status", ["active", "pending"]);
+  if (pendingSeatError) {
+    console.error("Seat invitation pending-seat lookup failed", { companyId: resolved.companyId, error: pendingSeatError });
+    return apiJson({ success: false, error: "Database error" }, { status: 500 });
+  }
+  const existingSeat = (countedSeats || []).find((seat: any) => seat.normalized_email === email);
+  if (existingSeat) return apiJson({ success: false, error: "Duplicate invitation" }, { status: 409 });
+  const pendingCount = (countedSeats || []).filter((seat: any) => seat.status === "pending").length;
+  const availableSeats = Number(entitlement?.remaining?.seat ?? 0) - pendingCount;
+  if (Boolean(entitlement?.blocked) || ["NO_ACTIVE_SUBSCRIPTION", "TRIAL_CANCELLED", "TRIAL_EXPIRED"].includes(String(entitlement?.state || "")) || availableSeats <= 0) {
+    return apiJson({ success: false, error: "Seat quota exceeded" }, { status: 403 });
+  }
+
   const { data, error } = await admin.rpc("create_seat_invitation_atomic", {
     p_company_id: resolved.companyId,
     p_email: email,
@@ -115,4 +138,8 @@ export async function POST(req: Request) {
     console.error("Seat invitation email service failed", mailError);
   }
   return apiJson({ success: true, message: "Invitation sent successfully", invitationLink, seat: { ...seat, status: "pending" } });
+  } catch (error) {
+    console.error("Unexpected seat invitation service error", error);
+    return apiJson({ success: false, error: "Invitation service error" }, { status: 500 });
+  }
 }

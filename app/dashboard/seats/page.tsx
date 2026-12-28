@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { readableApiError } from "@/lib/api/error-message";
 
 type SeatSummary = {
   allocated: number;
@@ -40,16 +41,6 @@ type PlantOption = {
   status: string;
 };
 type LineOption = { id: string; name: string; plant_id: string };
-
-function readableError(error: unknown, fallback = "Unable to send invitation") {
-  if (typeof error === "string") return error;
-  if (error && typeof error === "object") {
-    const value = error as { message?: unknown; error?: unknown };
-    if (typeof value.message === "string") return value.message;
-    if (typeof value.error === "string") return value.error;
-  }
-  return fallback;
-}
 
 export default function SeatsManagementPage() {
   const [summary, setSummary] = useState<SeatSummary>({
@@ -97,10 +88,10 @@ export default function SeatsManagementPage() {
       const plantsPayload = await plantsRes.json();
 
       if (!seatsRes.ok) {
-        throw new Error(seatsPayload.error || "Failed to load seats");
+        throw new Error(readableApiError(seatsPayload, "Failed to load seats"));
       }
       if (!plantsRes.ok) {
-        throw new Error(plantsPayload.error || "Failed to load plants");
+        throw new Error(readableApiError(plantsPayload, "Failed to load plants"));
       }
 
       setSummary(seatsPayload.summary || { allocated: 0, active: 0, pending: 0, remaining: 0 });
@@ -109,7 +100,7 @@ export default function SeatsManagementPage() {
       const lineResponses = await Promise.all((plantsPayload.plants || []).map((plant: PlantOption) => fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plant.id)}`, { cache: 'no-store' }).then((response) => response.json())));
       setLines(lineResponses.flatMap((payload: any) => payload.items || []));
     } catch (err: any) {
-      setError(err?.message || "Unable to load seat data");
+      setError(readableApiError(err, "Unable to load seat data"));
     } finally {
       setLoading(false);
     }
@@ -120,9 +111,9 @@ export default function SeatsManagementPage() {
     try {
       const response = await fetch(`/api/user/seats/${seatId}/lines`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ line_ids: selectedLineIds }) });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error || 'Unable to update line assignments.');
+      if (!response.ok) throw new Error(readableApiError(payload, 'Unable to update line assignments.'));
       setEditingSeatId(''); setSuccess('Production-line assignments saved.'); await fetchData();
-    } catch (err: any) { setError(err?.message || 'Unable to update line assignments.'); }
+    } catch (err: any) { setError(readableApiError(err, 'Unable to update line assignments.')); }
     finally { setSaving(false); }
   }
 
@@ -131,9 +122,9 @@ export default function SeatsManagementPage() {
     try {
       const response = await fetch(`/api/user/seats/${seatId}/plants`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ plant_ids: selectedPlantIds }) });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error || 'Unable to update plant assignments.');
+      if (!response.ok) throw new Error(readableApiError(payload, 'Unable to update plant assignments.'));
       setEditingPlantSeatId(''); setSuccess('Plant assignments saved.'); await fetchData();
-    } catch (err: any) { setError(err?.message || 'Unable to update plant assignments.'); }
+    } catch (err: any) { setError(readableApiError(err, 'Unable to update plant assignments.')); }
     finally { setSaving(false); }
   }
 
@@ -142,9 +133,9 @@ export default function SeatsManagementPage() {
     try {
       const response = await fetch('/api/user/seats', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: seatId, role }) });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error || 'Unable to update seat role.');
+      if (!response.ok) throw new Error(readableApiError(payload, 'Unable to update seat role.'));
       setSuccess('Seat role updated.'); await fetchData();
-    } catch (err: any) { setError(err?.message || 'Unable to update seat role.'); }
+    } catch (err: any) { setError(readableApiError(err, 'Unable to update seat role.')); }
     finally { setSaving(false); }
   }
 
@@ -164,9 +155,9 @@ export default function SeatsManagementPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(form),
       });
-      const payload = await res.json();
+      const payload = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(readableError(payload, "Unable to send invitation"));
+        throw new Error(readableApiError(payload, `Unable to send invitation (${res.status})`));
       }
 
       setSuccess("Invitation sent successfully.");
@@ -181,7 +172,7 @@ export default function SeatsManagementPage() {
       await fetchData();
       setModalOpen(false);
     } catch (err: any) {
-      setError(readableError(err));
+      setError(readableApiError(err));
     } finally {
       setSaving(false);
     }
@@ -196,12 +187,12 @@ export default function SeatsManagementPage() {
       });
       const payload = await res.json();
       if (!res.ok) {
-        throw new Error(payload.error || "Failed to deactivate seat");
+        throw new Error(readableApiError(payload, "Failed to deactivate seat"));
       }
       setSuccess("Seat deactivated.");
       await fetchData();
     } catch (err: any) {
-      setError(err?.message || "Unable to deactivate seat");
+      setError(readableApiError(err, "Unable to deactivate seat"));
     }
   }
 
