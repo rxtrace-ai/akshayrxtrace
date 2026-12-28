@@ -1,6 +1,7 @@
 import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
 import { supabaseServer } from "@/lib/supabase/server";
+import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { hashSeatInviteToken } from "@/lib/seats/invitations";
 import { consumeRateLimit } from "@/lib/security/rateLimit";
 
@@ -63,7 +64,7 @@ export async function POST(req: Request) {
   }
 
   const tokenHash = hashSeatInviteToken(token);
-  const { data, error } = await supabase.rpc("accept_seat_invitation", {
+  const { data, error } = await getSupabaseAdmin().rpc("accept_seat_invitation", {
     p_token_hash: tokenHash,
     p_user_id: user.id,
     p_email: user.email,

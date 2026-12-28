@@ -10,6 +10,8 @@ describe("Seat Management invitation workflow", () => {
   const page = read("app/dashboard/seats/page.tsx");
   const route = read("app/api/admin/seats/invite/route.ts");
   const migration = read("supabase/migrations/20270109010000_seat_invitations_allow_unassigned_users.sql");
+  const lifecycleMigration = read("supabase/migrations/20270110010000_seat_invitation_lifecycle.sql");
+  const resendRoute = read("app/api/admin/seats/invitations/[id]/resend/route.ts");
 
   it("keeps Invite User available without plants or quota remaining and allows optional assignment", () => {
     expect(page).toContain("onClick={() => setModalOpen(true)}");
@@ -37,6 +39,10 @@ describe("Seat Management invitation workflow", () => {
     expect(route).toContain("invitationLink,");
     expect(page).toContain("payload.invitationLink || null");
     expect(page).toContain('setSuccess("Invitation sent successfully.")');
+    expect(page).toContain("Copy invitation link");
+    expect(page).toContain("Resend invitation");
+    expect(route).toContain("invitationId: rpcPayload.invitation_id");
+    expect(resendRoute).toContain('admin.rpc("resend_seat_invitation_atomic"');
     expect(page).toContain("await fetchData();\n      setModalOpen(false);");
     expect(page).toContain("readableApiError(payload,");
     expect(readableApiError({ error: { message: "Seat quota exceeded" } })).toBe("Seat quota exceeded");
@@ -47,5 +53,16 @@ describe("Seat Management invitation workflow", () => {
     expect(migration).toContain("pg_get_functiondef(routine)");
     expect(migration).toContain("p_plant_ids := ''{}''::uuid[]");
     expect(migration).toContain("Keep entitlement, duplicate-seat, token creation, and company locking behavior");
+  });
+
+  it("keeps revoked invites as history and excludes them from uniqueness and seat lifecycle", () => {
+    expect(lifecycleMigration).toContain("DROP INDEX IF EXISTS public.seat_invitations_company_email_unique");
+    expect(lifecycleMigration).toContain("WHERE status = 'pending'");
+    expect(lifecycleMigration).toContain("status='deactivated'");
+    expect(lifecycleMigration).toContain("UPDATE public.seat_line_assignments");
+    expect(lifecycleMigration).toContain("UPDATE public.seat_plant_assignments SET status='active'");
+    expect(lifecycleMigration).toContain("UPDATE public.seat_line_assignments SET status='active'");
+    expect(lifecycleMigration).toContain("resend_seat_invitation_atomic");
+    expect(page).toContain("payload.deliveryStatus === \"failed\"");
   });
 });

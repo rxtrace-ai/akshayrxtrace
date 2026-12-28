@@ -81,7 +81,7 @@ export async function POST(req: Request) {
     console.error("Seat invitation pending-seat lookup failed", { companyId: resolved.companyId, error: pendingSeatError });
     return apiJson({ success: false, error: "Database error" }, { status: 500 });
   }
-  const existingSeat = (countedSeats || []).find((seat: any) => seat.normalized_email === email);
+  const existingSeat = (countedSeats || []).find((seat: any) => String(seat.normalized_email || seat.email || "").trim().toLowerCase() === email);
   if (existingSeat) return apiJson({ success: false, error: "Duplicate invitation" }, { status: 409 });
   const pendingCount = (countedSeats || []).filter((seat: any) => seat.status === "pending").length;
   const availableSeats = Number(entitlement?.remaining?.seat ?? 0) - pendingCount;
@@ -124,20 +124,22 @@ export async function POST(req: Request) {
     return apiJson({ success: false, error: "Database error" }, { status: 500 });
   }
   if (validatedLines.length) {
-    const { error: lineInsertError } = await admin.from("seat_line_assignments").insert(validatedLines.map((line) => ({ company_id: resolved.companyId, seat_id: seatId, plant_id: line.plant_id, production_line_id: line.id, status: "active" })));
+    const { error: lineInsertError } = await admin.from("seat_line_assignments").insert(validatedLines.map((line) => ({ company_id: resolved.companyId, seat_id: seatId, plant_id: line.plant_id, production_line_id: line.id, status: "pending" })));
     if (lineInsertError) {
       console.error("Seat invitation line assignment failed", lineInsertError);
       return apiJson({ success: false, error: "Database error" }, { status: 500 });
     }
   }
 
+  let deliveryStatus: "sent" | "failed" = "failed";
   try {
     const mail = await sendInviteEmail({ to: email, companyName: String((resolved.company as any)?.company_name || "Your Company"), inviteUrl: invitationLink });
-    if (!mail?.success) console.error("Seat invitation email service failed", mail);
+    if (mail?.success) deliveryStatus = "sent";
+    else console.error("Seat invitation email service failed", mail);
   } catch (mailError) {
     console.error("Seat invitation email service failed", mailError);
   }
-  return apiJson({ success: true, message: "Invitation sent successfully", invitationLink, seat: { ...seat, status: "pending" } });
+  return apiJson({ success: true, message: deliveryStatus === "sent" ? "Invitation sent successfully" : "Invitation created; email delivery failed. Copy the invitation link or resend.", invitationId: rpcPayload.invitation_id, invitationStatus: "pending", deliveryStatus, invitationLink, seat: { ...seat, status: "pending", email } });
   } catch (error) {
     console.error("Unexpected seat invitation service error", error);
     return apiJson({ success: false, error: "Invitation service error" }, { status: 500 });

@@ -2,6 +2,7 @@ import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
 import { supabaseServer } from "@/lib/supabase/server";
 import { resolveCompanyForUser } from "@/lib/company/resolve";
+import { getSupabaseAdmin } from "@/lib/supabase/admin";
 
 export async function POST(
   _req: Request,
@@ -19,16 +20,25 @@ export async function POST(
   }
 
   const resolved = await resolveCompanyForUser(supabase, user.id, "id");
-  if (!resolved || !resolved.isOwner) {
+  if (!resolved) {
     return apiJson({ error: "Forbidden" }, { status: 403 });
   }
+  let canManageSeats = resolved.isOwner;
+  if (!canManageSeats) {
+    const admin = getSupabaseAdmin();
+    const { data: actorSeat, error: actorSeatError } = await admin.from("seats").select("id,role")
+      .eq("company_id", resolved.companyId).eq("user_id", user.id).eq("status", "active").eq("active", true).maybeSingle();
+    if (actorSeatError) return apiJson({ error: "Unable to verify seat permissions." }, { status: 500 });
+    canManageSeats = Boolean(actorSeat?.id && ["admin", "company_admin"].includes(String(actorSeat.role || "").toLowerCase()));
+  }
+  if (!canManageSeats) return apiJson({ error: "Forbidden" }, { status: 403 });
 
   const seatId = String(params?.id || "").trim();
   if (!seatId) {
     return apiJson({ error: "INVALID_SEAT_ID" }, { status: 400 });
   }
 
-  const { data, error } = await supabase.rpc("deactivate_seat_atomic", {
+  const { data, error } = await getSupabaseAdmin().rpc("deactivate_seat_atomic", {
     p_company_id: resolved.companyId,
     p_actor_user_id: user.id,
     p_seat_id: seatId,

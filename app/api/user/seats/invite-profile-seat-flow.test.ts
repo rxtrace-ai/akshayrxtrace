@@ -23,6 +23,7 @@ let db: MockDb;
 let rpcFailure: string | null = null;
 let entitlementRemaining = 5;
 let entitlementState = "ACTIVE";
+let nextInvitationNumber = 1;
 
 class QueryBuilder {
   private filters: Array<(row: any) => boolean> = [];
@@ -129,14 +130,16 @@ function createMockClient() {
       }
       if (name === "create_seat_invitation_atomic") {
         if (rpcFailure) return { data: null, error: new Error(rpcFailure) };
-        const seatId = "seat-1";
-        const invitationId = "invite-1";
-        const rawToken = "token-123";
+        const sequence = nextInvitationNumber++;
+        const seatId = `seat-${sequence}`;
+        const invitationId = `invite-${sequence}`;
+        const rawToken = `token-${sequence}`;
         const tokenHash = hashSeatInviteToken(rawToken);
-        db.seats.push({
+        const createdSeat = {
           id: seatId,
           company_id: db.companyId,
           email: params.p_email,
+          normalized_email: String(params.p_email).toLowerCase(),
           role: params.p_role,
           status: "pending",
           active: false,
@@ -145,8 +148,9 @@ function createMockClient() {
           activated_at: null,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
-        });
-        db.seatInvitations.push({
+        };
+        db.seats.push(createdSeat);
+        const createdInvitation = {
           id: invitationId,
           seat_id: seatId,
           company_id: db.companyId,
@@ -156,18 +160,19 @@ function createMockClient() {
           expires_at: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString(),
           consumed_at: null,
           created_at: new Date().toISOString(),
-        });
+        };
+        db.seatInvitations.push(createdInvitation);
         for (const plantId of params.p_plant_ids || []) {
           db.seatPlantAssignments.push({ company_id: db.companyId, seat_id: seatId, plant_id: plantId, status: "active" });
         }
         return {
           data: {
             success: true,
-            seat: db.seats[0],
+            seat: createdSeat,
             invitation_id: invitationId,
             token: rawToken,
             invite_url: `/invite/accept?token=${rawToken}`,
-            expires_at: db.seatInvitations[0].expires_at,
+            expires_at: createdInvitation.expires_at,
           },
           error: null,
         };
@@ -185,6 +190,8 @@ function createMockClient() {
         seat.updated_at = new Date().toISOString();
         invite.status = "accepted";
         invite.consumed_at = new Date().toISOString();
+        db.seatPlantAssignments.filter((a) => a.seat_id === seat.id && a.status === "pending").forEach((a) => { a.status = "active"; });
+        db.seatLineAssignments.filter((a) => a.seat_id === seat.id && a.status === "pending").forEach((a) => { a.status = "active"; });
         return { data: { success: true, seat, invitation_id: invite.id }, error: null };
       }
 
@@ -242,6 +249,7 @@ describe("invite -> profile -> seat integration guard", () => {
     rpcFailure = null;
     entitlementRemaining = 5;
     entitlementState = "ACTIVE";
+    nextInvitationNumber = 1;
     currentUser = null;
   });
 
@@ -291,7 +299,7 @@ describe("invite -> profile -> seat integration guard", () => {
     const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in", plant_ids: ["plant-1"], line_ids: ["line-1"] }) }));
     expect(response.status).toBe(200);
     expect(db.seatPlantAssignments).toHaveLength(1);
-    expect(db.seatLineAssignments).toMatchObject([{ production_line_id: "line-1", plant_id: "plant-1" }]);
+    expect(db.seatLineAssignments).toMatchObject([{ production_line_id: "line-1", plant_id: "plant-1", status: "pending" }]);
   });
 
   it("creates invite, accepts it, ensures profile exists, and returns seat in owner API", async () => {
@@ -313,7 +321,8 @@ describe("invite -> profile -> seat integration guard", () => {
     expect(inviteRes.status).toBe(200);
     const invitePayload = await inviteRes.json();
     expect(invitePayload).toMatchObject({ success: true, message: "Invitation sent successfully" });
-    expect(invitePayload.invitationLink).toContain("/invite/accept?token=token-123");
+    expect(invitePayload.invitationLink).toContain("/invite/accept?token=token-1");
+    expect(invitePayload).toMatchObject({ invitationId: "invite-1", invitationStatus: "pending", deliveryStatus: "sent" });
     expect(invitePayload.seat.full_name).toBe("Member Name");
     expect(db.seatPlantAssignments).toHaveLength(0);
 
@@ -321,7 +330,7 @@ describe("invite -> profile -> seat integration guard", () => {
     const acceptReq = new Request("http://localhost/api/user/seats/invitations/accept", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: "token-123" }),
+      body: JSON.stringify({ token: "token-1" }),
     });
     const acceptRes = await acceptPost(acceptReq);
     expect(acceptRes.status).toBe(200);
@@ -338,5 +347,20 @@ describe("invite -> profile -> seat integration guard", () => {
     const payload = await seatsRes.json();
     expect(payload.seats.length).toBe(1);
     expect(payload.seats[0].status).toBe("active");
+  });
+
+  it("creates a fresh seat and invitation using the corrected normalized email after deactivation", async () => {
+    const { POST } = await import("@/app/api/admin/seats/invite/route");
+    currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
+    db.seats.push({ id: "old-seat", company_id: db.companyId, email: "wrong@rxtrace.in", normalized_email: "wrong@rxtrace.in", status: "deactivated", active: false });
+    db.seatInvitations.push({ id: "old-invite", seat_id: "old-seat", company_id: db.companyId, email: "wrong@rxtrace.in", status: "revoked" });
+    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "  Corrected@RxTrace.in  " }) }));
+    const payload = await response.json();
+    expect(response.status).toBe(200);
+    expect(db.seats).toHaveLength(2);
+    expect(db.seats[1]).toMatchObject({ id: "seat-1", email: "corrected@rxtrace.in", normalized_email: "corrected@rxtrace.in", status: "pending" });
+    expect(db.seatInvitations[1]).toMatchObject({ id: "invite-1", email: "corrected@rxtrace.in", status: "pending" });
+    expect(payload.invitationId).toBe("invite-1");
+    expect(payload.invitationLink).toContain("token-1");
   });
 });

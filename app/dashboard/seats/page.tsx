@@ -162,6 +162,7 @@ export default function SeatsManagementPage() {
 
       setSuccess("Invitation sent successfully.");
       setInviteUrl(payload.invitationLink || null);
+      if (payload.deliveryStatus === "failed") setSuccess("Invitation created; email delivery failed. Copy the link or resend it.");
       setForm({
         full_name: "",
         email: "",
@@ -176,6 +177,25 @@ export default function SeatsManagementPage() {
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleResendInvitation(invitationId: string) {
+    setSaving(true); setError(null); setSuccess(null); setInviteUrl(null);
+    try {
+      const response = await fetch(`/api/admin/seats/invitations/${encodeURIComponent(invitationId)}/resend`, { method: "POST" });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(readableApiError(payload, `Unable to resend invitation (${response.status})`));
+      setInviteUrl(payload.invitationLink || null);
+      setSuccess(payload.deliveryStatus === "sent" ? "Invitation resent successfully." : "Invitation link refreshed; email delivery failed. Copy the link and share it.");
+      await fetchData();
+    } catch (err: any) { setError(readableApiError(err, "Unable to resend invitation")); }
+    finally { setSaving(false); }
+  }
+
+  async function copyInvitationLink() {
+    if (!inviteUrl) return;
+    try { await navigator.clipboard.writeText(inviteUrl); setSuccess("Invitation link copied."); }
+    catch { setError("Could not copy the invitation link. Select and copy it manually."); }
   }
 
   async function handleDeactivateSeat(seatId: string) {
@@ -267,6 +287,7 @@ export default function SeatsManagementPage() {
       {inviteUrl && (
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
           Invite link: <span className="font-mono break-all">{inviteUrl}</span>
+          <Button className="ml-2" size="sm" variant="outline" onClick={() => void copyInvitationLink()}>Copy invitation link</Button>
         </div>
       )}
 
@@ -316,6 +337,7 @@ export default function SeatsManagementPage() {
                         {seat.invitation
                           ? `${seat.invitation.status}`
                           : "-"}
+                        {seat.status === "pending" && seat.invitation?.status === "pending" && <div className="mt-1"><Button size="sm" variant="outline" disabled={saving} onClick={() => void handleResendInvitation(seat.invitation!.id)}>Resend invitation</Button></div>}
                       </td>
                       <td className="px-2 py-2">
                         {seat.status !== "deactivated" && (

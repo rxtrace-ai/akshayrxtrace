@@ -61,11 +61,11 @@ export async function GET() {
           .select("seat_id, plant_id, status, plants(id, name, status)")
           .eq("company_id", context.companyId)
           .in("seat_id", seatIds)
-          .eq("status", "active")
+          .in("status", ["pending", "active"])
       : { data: [], error: null };
 
   const { data: lineAssignments, error: lineAssignmentsError } = seatIds.length
-    ? await admin.from('seat_line_assignments').select('seat_id,production_line_id,plant_id,plant_production_lines(id,name,is_active)').eq('company_id', context.companyId).in('seat_id', seatIds).eq('status', 'active')
+    ? await admin.from('seat_line_assignments').select('seat_id,production_line_id,plant_id,plant_production_lines(id,name,is_active)').eq('company_id', context.companyId).in('seat_id', seatIds).in('status', ['pending', 'active'])
     : { data: [], error: null };
   if (lineAssignmentsError) return apiJson({ error: lineAssignmentsError.message }, { status: 500 });
   const linesBySeat = new Map<string, Array<{ id: string; name: string | null; plant_id: string }>>();
