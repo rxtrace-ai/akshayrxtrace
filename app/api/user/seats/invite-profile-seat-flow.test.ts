@@ -13,20 +13,34 @@ type MockDb = {
   seatInvitations: any[];
   userProfiles: any[];
   seatPlantAssignments: any[];
+  seatLineAssignments: any[];
   plants: any[];
+  lines: any[];
 };
 
 let currentUser: MockUser | null = null;
 let db: MockDb;
+let rpcFailure: string | null = null;
 
 class QueryBuilder {
   private filters: Array<(row: any) => boolean> = [];
   private orderBy: { col: string; asc: boolean } | null = null;
+  private updatePayload: any = null;
 
   constructor(private table: string) {}
 
   select(_cols: string) {
     return this;
+  }
+
+  update(payload: any) {
+    this.updatePayload = payload;
+    return this;
+  }
+
+  async single() {
+    const row = this.run()[0] ?? null;
+    return { data: row, error: row ? null : new Error("Row not found") };
   }
 
   eq(column: string, value: any) {
@@ -60,9 +74,14 @@ class QueryBuilder {
     if (this.table === "seat_invitations") source = db.seatInvitations;
     if (this.table === "user_profiles") source = db.userProfiles;
     if (this.table === "seat_plant_assignments") source = db.seatPlantAssignments;
+    if (this.table === "seat_line_assignments") source = db.seatLineAssignments;
     if (this.table === "plants") source = db.plants;
+    if (this.table === "plant_production_lines") source = db.lines;
 
     let rows = source.filter((row) => this.filters.every((fn) => fn(row)));
+    if (this.updatePayload) {
+      for (const row of rows) Object.assign(row, this.updatePayload);
+    }
     if (this.table === "seat_plant_assignments") {
       rows = rows.map((row) => ({
         ...row,
@@ -88,6 +107,11 @@ function createMockClient() {
     },
     from: (table: string) => {
       const qb: any = new QueryBuilder(table);
+      qb.insert = async (payload: any) => {
+        const rows = Array.isArray(payload) ? payload : [payload];
+        if (table === "seat_line_assignments") db.seatLineAssignments.push(...rows);
+        return { data: rows, error: null };
+      };
       qb.upsert = async (payload: any, opts?: { onConflict?: string }) => {
         const conflictKey = opts?.onConflict || "id";
         const index = db.userProfiles.findIndex((row) => row[conflictKey] === payload[conflictKey]);
@@ -99,6 +123,7 @@ function createMockClient() {
     },
     rpc: async (name: string, params: Record<string, any>) => {
       if (name === "create_seat_invitation_atomic") {
+        if (rpcFailure) return { data: null, error: new Error(rpcFailure) };
         const seatId = "seat-1";
         const invitationId = "invite-1";
         const rawToken = "token-123";
@@ -127,6 +152,9 @@ function createMockClient() {
           consumed_at: null,
           created_at: new Date().toISOString(),
         });
+        for (const plantId of params.p_plant_ids || []) {
+          db.seatPlantAssignments.push({ company_id: db.companyId, seat_id: seatId, plant_id: plantId, status: "active" });
+        }
         return {
           data: {
             success: true,
@@ -202,9 +230,50 @@ describe("invite -> profile -> seat integration guard", () => {
       seatInvitations: [],
       userProfiles: [],
       seatPlantAssignments: [],
+      seatLineAssignments: [],
       plants: [{ id: "plant-1", company_id: "company-1", status: "active", name: "Plant A" }],
+      lines: [{ id: "line-1", company_id: "company-1", plant_id: "plant-1", is_active: true, name: "Line A" }],
     };
+    rpcFailure = null;
     currentUser = null;
+  });
+
+  it("rejects malformed email with a readable validation error", async () => {
+    const { POST } = await import("@/app/api/admin/seats/invite/route");
+    currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
+    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "bad", role: "operator" }) }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ success: false, error: "Invalid email" });
+  });
+
+  it("maps duplicate and quota failures from the atomic invitation routine", async () => {
+    const { POST } = await import("@/app/api/admin/seats/invite/route");
+    currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
+    rpcFailure = "SEAT_ALREADY_EXISTS";
+    const duplicate = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toMatchObject({ error: "Duplicate invitation" });
+    rpcFailure = "SEAT_QUOTA_EXCEEDED";
+    const quota = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
+    expect(quota.status).toBe(403);
+    expect(await quota.json()).toMatchObject({ error: "Seat quota exceeded" });
+  });
+
+  it("denies invitations from users without company seat permission", async () => {
+    const { POST } = await import("@/app/api/admin/seats/invite/route");
+    currentUser = { id: "operator-1", email: "operator@rxtrace.in" };
+    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: "Permission denied" });
+  });
+
+  it("creates plant and line assignments when selected", async () => {
+    const { POST } = await import("@/app/api/admin/seats/invite/route");
+    currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
+    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in", plant_ids: ["plant-1"], line_ids: ["line-1"] }) }));
+    expect(response.status).toBe(200);
+    expect(db.seatPlantAssignments).toHaveLength(1);
+    expect(db.seatLineAssignments).toMatchObject([{ production_line_id: "line-1", plant_id: "plant-1" }]);
   });
 
   it("creates invite, accepts it, ensures profile exists, and returns seat in owner API", async () => {
@@ -216,14 +285,19 @@ describe("invite -> profile -> seat integration guard", () => {
     const inviteReq = new Request("http://localhost/api/admin/seats/invite", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+        body: JSON.stringify({
+        full_name: "Member Name",
         email: "member@rxtrace.in",
         role: "operator",
-        plant_ids: ["plant-1"],
       }),
     });
     const inviteRes = await invitePost(inviteReq);
     expect(inviteRes.status).toBe(200);
+    const invitePayload = await inviteRes.json();
+    expect(invitePayload).toMatchObject({ success: true, message: "Invitation sent successfully" });
+    expect(invitePayload.invitationLink).toContain("/invite/accept?token=token-123");
+    expect(invitePayload.seat.full_name).toBe("Member Name");
+    expect(db.seatPlantAssignments).toHaveLength(0);
 
     currentUser = { id: "invited-1", email: "member@rxtrace.in", user_metadata: { full_name: "Member Name" } };
     const acceptReq = new Request("http://localhost/api/user/seats/invitations/accept", {

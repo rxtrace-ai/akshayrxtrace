@@ -1,150 +1,118 @@
-import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
 import { supabaseServer } from "@/lib/supabase/server";
+import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { resolveCompanyForUser } from "@/lib/company/resolve";
 import { sendInviteEmail } from "@/lib/email";
 
-function normalizeRole(raw: unknown): "admin" | "plant_manager" | "line_supervisor" | "operator" | "auditor" {
-  const value = String(raw || "operator").trim().toLowerCase();
-  if (["admin", "plant_manager", "line_supervisor", "operator", "auditor"].includes(value)) return value as ReturnType<typeof normalizeRole>;
-  if (value === "viewer") return "auditor";
-  return "operator";
+const VALID_ROLES = new Set(["admin", "company_admin", "plant_manager", "line_supervisor", "operator", "auditor", "viewer"]);
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function roleForRpc(role: string) {
+  if (role === "company_admin") return "admin";
+  if (role === "auditor") return "viewer";
+  if (role === "plant_manager" || role === "line_supervisor") return "operator";
+  return role;
 }
 
 export async function POST(req: Request) {
   const supabase = await supabaseServer();
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
-
-  if (authError || !user) {
-    return apiJson({ error: "Unauthorized" }, { status: 401 });
-  }
+  const { data: { user }, error: authError } = await supabase.auth.getUser();
+  if (authError || !user) return apiJson({ success: false, error: "Permission denied" }, { status: 401 });
 
   const resolved = await resolveCompanyForUser(supabase, user.id, "id, company_name");
-  if (!resolved) {
-    return apiJson({ error: "Forbidden" }, { status: 403 });
-  }
+  if (!resolved) return apiJson({ success: false, error: "Permission denied" }, { status: 403 });
 
   let canInvite = resolved.isOwner;
   if (!canInvite) {
-    const { data: inviterSeat, error: inviterSeatError } = await supabase
-      .from("seats")
-      .select("id,role")
-      .eq("company_id", resolved.companyId)
-      .eq("user_id", user.id)
-      .eq("status", "active")
-      .maybeSingle();
-
-    if (inviterSeatError) {
-      return apiJson({ error: inviterSeatError.message }, { status: 500 });
+    const { data: inviterSeat, error } = await supabase.from("seats").select("id,role")
+      .eq("company_id", resolved.companyId).eq("user_id", user.id).eq("status", "active").maybeSingle();
+    if (error) {
+      console.error("Seat invitation permission lookup failed", error);
+      return apiJson({ success: false, error: "Database error" }, { status: 500 });
     }
-
     canInvite = Boolean(inviterSeat?.id && ["admin", "company_admin"].includes(String(inviterSeat.role || "").toLowerCase()));
   }
+  if (!canInvite) return apiJson({ success: false, error: "Permission denied" }, { status: 403 });
 
-  if (!canInvite) {
-    return apiJson({ error: "FORBIDDEN" }, { status: 403 });
-  }
-
-  const body = await req.json().catch(() => ({}));
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== "object") return apiJson({ success: false, error: "Invalid invitation details" }, { status: 400 });
   const email = String(body.email || "").trim().toLowerCase();
-  const role = normalizeRole(body.role);
-  const plantIds = Array.isArray(body.plant_ids)
-    ? body.plant_ids.map((value: unknown) => String(value)).filter(Boolean)
-    : [];
+  const role = String(body.role || "operator").trim().toLowerCase();
+  const fullName = String(body.full_name || "").trim();
+  const plantIds = Array.isArray(body.plant_ids) ? [...new Set(body.plant_ids.map(String).filter(Boolean))] : [];
+  const lineIds = Array.isArray(body.line_ids) ? [...new Set(body.line_ids.map(String).filter(Boolean))] : [];
+  if (!EMAIL_PATTERN.test(email)) return apiJson({ success: false, error: "Invalid email" }, { status: 400 });
+  if (!VALID_ROLES.has(role)) return apiJson({ success: false, error: "Select a valid role" }, { status: 400 });
 
-  if (!email || !email.includes("@")) {
-    return apiJson({ error: "INVALID_EMAIL" }, { status: 400 });
+  const admin = getSupabaseAdmin();
+  if (plantIds.length) {
+    const { data: plants, error } = await admin.from("plants").select("id").eq("company_id", resolved.companyId).in("id", plantIds);
+    if (error) {
+      console.error("Seat invitation plant validation failed", error);
+      return apiJson({ success: false, error: "Database error" }, { status: 500 });
+    }
+    if ((plants || []).length !== plantIds.length) return apiJson({ success: false, error: "Selected plant is not available in this company" }, { status: 400 });
   }
-  if (plantIds.length === 0) {
-    return apiJson({ error: "PLANT_SELECTION_REQUIRED" }, { status: 400 });
+  let validatedLines: Array<{ id: string; plant_id: string }> = [];
+  if (lineIds.length) {
+    const { data, error } = await admin.from("plant_production_lines").select("id,plant_id").eq("company_id", resolved.companyId).in("id", lineIds).eq("is_active", true);
+    if (error) {
+      console.error("Seat invitation line validation failed", error);
+      return apiJson({ success: false, error: "Database error" }, { status: 500 });
+    }
+    validatedLines = (data || []) as Array<{ id: string; plant_id: string }>;
+    if (!plantIds.length || validatedLines.length !== lineIds.length || validatedLines.some((line) => !plantIds.includes(line.plant_id))) {
+      return apiJson({ success: false, error: "Selected production line must belong to an assigned company plant" }, { status: 400 });
+    }
   }
 
-  const { data, error } = await supabase.rpc("create_seat_invitation_atomic", {
+  const { data, error } = await admin.rpc("create_seat_invitation_atomic", {
     p_company_id: resolved.companyId,
     p_email: email,
-    p_role: role,
+    p_role: roleForRpc(role),
     p_plant_ids: plantIds,
     p_invited_by: user.id,
   });
-
   if (error) {
-    const message = String(error.message || "Seat invite failed");
-    if (message.includes("SEAT_QUOTA_EXCEEDED") || message.includes("SEAT_LIMIT_EXCEEDED")) {
-      return apiJson({ error: "SEAT_QUOTA_EXCEEDED" }, { status: 403 });
-    }
-    if (message.includes("PLANT_SELECTION_REQUIRED")) {
-      return apiJson({ error: "PLANT_SELECTION_REQUIRED" }, { status: 400 });
-    }
-    if (message.includes("INVALID_PLANT_SELECTION")) {
-      return apiJson({ error: "INVALID_PLANT_SELECTION" }, { status: 400 });
-    }
-    if (message.includes("SEAT_ALREADY_EXISTS")) {
-      return apiJson({ error: "SEAT_ALREADY_EXISTS" }, { status: 409 });
-    }
-    if (message.includes("FORBIDDEN")) {
-      return apiJson({ error: "FORBIDDEN" }, { status: 403 });
-    }
-    return apiJson({ error: message }, { status: 500 });
+    const detail = String(error.message || error);
+    console.error("Seat invitation creation failed", { companyId: resolved.companyId, email, detail });
+    if (/SEAT_QUOTA_EXCEEDED|SEAT_LIMIT_EXCEEDED|TRIAL_EXPIRED|NO_ACTIVE_SUBSCRIPTION|TRIAL_CANCELLED/.test(detail)) return apiJson({ success: false, error: "Seat quota exceeded" }, { status: 403 });
+    if (/SEAT_ALREADY_EXISTS|DUPLICATE|INVITATION_ALREADY_EXISTS/.test(detail)) return apiJson({ success: false, error: "Duplicate invitation" }, { status: 409 });
+    if (/INVALID_EMAIL/.test(detail)) return apiJson({ success: false, error: "Invalid email" }, { status: 400 });
+    if (/FORBIDDEN/.test(detail)) return apiJson({ success: false, error: "Permission denied" }, { status: 403 });
+    return apiJson({ success: false, error: "Database error" }, { status: 500 });
   }
 
   const rpcPayload = Array.isArray(data) ? data[0] : data;
-  const appUrl = process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || new URL(req.url).origin;
-  const normalizedAppUrl = appUrl.replace(/\/+$/, "");
-  const rpcInviteUrl = typeof rpcPayload?.invite_url === "string" ? rpcPayload.invite_url : null;
-  const rpcToken = typeof rpcPayload?.token === "string" ? rpcPayload.token : null;
+  const appUrl = (process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || new URL(req.url).origin).replace(/\/+$/, "");
+  const token = typeof rpcPayload?.token === "string" ? rpcPayload.token : null;
+  const path = typeof rpcPayload?.invite_url === "string" ? rpcPayload.invite_url : token ? `/invite/accept?token=${encodeURIComponent(token)}` : null;
+  const invitationLink = path ? (/^https?:\/\//.test(path) ? path : `${appUrl}${path.startsWith("/") ? "" : "/"}${path}`) : null;
+  if (!invitationLink || !rpcPayload?.seat) {
+    console.error("Seat invitation RPC returned incomplete result", { companyId: resolved.companyId, email, rpcPayload });
+    return apiJson({ success: false, error: "Invitation service error" }, { status: 500 });
+  }
 
-  const inviteUrl =
-    rpcInviteUrl
-      ? (rpcInviteUrl.startsWith("http://") || rpcInviteUrl.startsWith("https://")
-          ? rpcInviteUrl
-          : `${normalizedAppUrl}${rpcInviteUrl.startsWith("/") ? "" : "/"}${rpcInviteUrl}`)
-      : (rpcToken ? `${normalizedAppUrl}/invite/accept?token=${encodeURIComponent(rpcToken)}` : null);
-
-  let emailSent = false;
-  let emailError: string | null = null;
-  if (!inviteUrl) {
-    emailError = "INVITE_LINK_UNAVAILABLE";
-    console.error("Invite email failed", {
-      reason: "INVITE_LINK_UNAVAILABLE",
-      inviteEmail: email,
-      companyId: resolved.companyId,
-    });
-  } else {
-    try {
-      const mailResult = await sendInviteEmail({
-        to: email,
-        companyName: String((resolved.company as any)?.company_name || "Your Company"),
-        inviteUrl,
-      });
-      emailSent = Boolean(mailResult?.success);
-      if (!emailSent && mailResult && "error" in mailResult) {
-        emailError = `EMAIL_SEND_FAILED: ${String(mailResult.error || "Unknown provider error")}`;
-      }
-    } catch (err: any) {
-      emailSent = false;
-      emailError = err?.message || "EMAIL_SEND_FAILED";
+  const seatId = String(rpcPayload.seat.id);
+  const { data: seat, error: seatUpdateError } = await admin.from("seats").update({ full_name: fullName || null, role, updated_at: new Date().toISOString() })
+    .eq("id", seatId).eq("company_id", resolved.companyId).select("*").single();
+  if (seatUpdateError) {
+    console.error("Seat invitation name/role update failed", seatUpdateError);
+    return apiJson({ success: false, error: "Database error" }, { status: 500 });
+  }
+  if (validatedLines.length) {
+    const { error: lineInsertError } = await admin.from("seat_line_assignments").insert(validatedLines.map((line) => ({ company_id: resolved.companyId, seat_id: seatId, plant_id: line.plant_id, production_line_id: line.id, status: "active" })));
+    if (lineInsertError) {
+      console.error("Seat invitation line assignment failed", lineInsertError);
+      return apiJson({ success: false, error: "Database error" }, { status: 500 });
     }
   }
 
-  return apiJson({
-    success: true,
-    inviteCreated: true,
-    emailSent,
-    invite: {
-      email,
-      role,
-      plant_ids: plantIds,
-      status: "pending",
-      expires_at: rpcPayload?.expires_at ?? null,
-    },
-    seat: rpcPayload?.seat || null,
-    invitation_id: rpcPayload?.invitation_id || null,
-    invite_url: inviteUrl,
-    email_sent: emailSent,
-    email_error: emailError,
-  });
+  try {
+    const mail = await sendInviteEmail({ to: email, companyName: String((resolved.company as any)?.company_name || "Your Company"), inviteUrl: invitationLink });
+    if (!mail?.success) console.error("Seat invitation email service failed", mail);
+  } catch (mailError) {
+    console.error("Seat invitation email service failed", mailError);
+  }
+  return apiJson({ success: true, message: "Invitation sent successfully", invitationLink, seat: { ...seat, status: "pending" } });
 }
-

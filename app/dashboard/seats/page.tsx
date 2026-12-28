@@ -41,6 +41,16 @@ type PlantOption = {
 };
 type LineOption = { id: string; name: string; plant_id: string };
 
+function readableError(error: unknown, fallback = "Unable to send invitation") {
+  if (typeof error === "string") return error;
+  if (error && typeof error === "object") {
+    const value = error as { message?: unknown; error?: unknown };
+    if (typeof value.message === "string") return value.message;
+    if (typeof value.error === "string") return value.error;
+  }
+  return fallback;
+}
+
 export default function SeatsManagementPage() {
   const [summary, setSummary] = useState<SeatSummary>({
     allocated: 0,
@@ -67,6 +77,7 @@ export default function SeatsManagementPage() {
     email: "",
     role: "operator",
     plant_ids: [] as string[],
+    line_ids: [] as string[],
   });
 
   const selectedPlants = useMemo(
@@ -155,25 +166,22 @@ export default function SeatsManagementPage() {
       });
       const payload = await res.json();
       if (!res.ok) {
-        throw new Error(payload.error || "Failed to send invite");
+        throw new Error(readableError(payload, "Unable to send invitation"));
       }
 
-      setSuccess(
-        payload.email_sent
-          ? "Invite sent successfully."
-          : `Invite created. Email sending failed.${payload.email_error ? ` ${payload.email_error}` : ""}`
-      );
-      setInviteUrl(payload.invite_url || null);
+      setSuccess("Invitation sent successfully.");
+      setInviteUrl(payload.invitationLink || null);
       setForm({
         full_name: "",
         email: "",
         role: "operator",
         plant_ids: [],
+        line_ids: [],
       });
-      setModalOpen(false);
       await fetchData();
+      setModalOpen(false);
     } catch (err: any) {
-      setError(err?.message || "Unable to send invite");
+      setError(readableError(err));
     } finally {
       setSaving(false);
     }
@@ -223,7 +231,6 @@ export default function SeatsManagementPage() {
         </div>
         <Button
           onClick={() => setModalOpen(true)}
-          disabled={Boolean(summary.blocked) || plants.length === 0}
         >
           Invite User
         </Button>
@@ -389,10 +396,10 @@ export default function SeatsManagementPage() {
                 </select>
               </div>
               <div className="space-y-2">
-                <label className="text-sm font-medium text-gray-700">Assign Plant IDs</label>
+                <label className="text-sm font-medium text-gray-700">Plant assignment (optional)</label>
                 <div className="max-h-40 overflow-y-auto rounded-md border border-gray-200 p-2">
                   {plants.length === 0 ? (
-                    <p className="text-sm text-gray-500">No active plants available.</p>
+                    <p className="text-sm text-gray-500">No plants available. You can assign a plant later.</p>
                   ) : (
                     plants.map((plant) => (
                       <label key={plant.id} className="flex items-center gap-2 py-1 text-sm">
@@ -408,13 +415,26 @@ export default function SeatsManagementPage() {
                   )}
                 </div>
               </div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium text-gray-700">Production-line assignment (optional)</label>
+                <div className="max-h-40 overflow-y-auto rounded-md border border-gray-200 p-2">
+                  {lines.filter((line) => form.plant_ids.includes(line.plant_id)).length === 0 ? (
+                    <p className="text-sm text-gray-500">Select a plant with production lines, or assign a line later.</p>
+                  ) : lines.filter((line) => form.plant_ids.includes(line.plant_id)).map((line) => (
+                    <label key={line.id} className="flex items-center gap-2 py-1 text-sm">
+                      <input type="checkbox" checked={form.line_ids.includes(line.id)} onChange={() => setForm((prev) => ({ ...prev, line_ids: prev.line_ids.includes(line.id) ? prev.line_ids.filter((id) => id !== line.id) : [...prev.line_ids, line.id] }))} />
+                      <span>{line.name}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
               <div className="flex justify-end gap-2 pt-2">
                 <Button variant="ghost" type="button" onClick={() => setModalOpen(false)}>
                   Cancel
                 </Button>
                 <Button
                   type="submit"
-                  disabled={saving || form.plant_ids.length === 0 || Boolean(summary.blocked)}
+                  disabled={saving}
                 >
                   {saving ? "Sending..." : "Send Invite"}
                 </Button>

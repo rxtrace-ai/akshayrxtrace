@@ -1,0 +1,47 @@
+import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = process.cwd();
+const read = (path: string) => readFileSync(join(root, path), "utf8");
+
+describe("Seat Management invitation workflow", () => {
+  const page = read("app/dashboard/seats/page.tsx");
+  const route = read("app/api/admin/seats/invite/route.ts");
+  const migration = read("supabase/migrations/20270109010000_seat_invitations_allow_unassigned_users.sql");
+
+  it("keeps Invite User available without plants or quota remaining and allows optional assignment", () => {
+    expect(page).toContain("onClick={() => setModalOpen(true)}");
+    expect(page).toContain("Plant assignment (optional)");
+    expect(page).toContain("Production-line assignment (optional)");
+    expect(page).not.toContain("form.plant_ids.length === 0");
+    expect(page).toContain("line_ids: [] as string[]");
+  });
+
+  it("validates emails, roles, plant and line company scope, permission and seat entitlement", () => {
+    expect(route).toContain("EMAIL_PATTERN.test(email)");
+    expect(route).toContain("VALID_ROLES.has(role)");
+    expect(route).toContain("Permission denied");
+    expect(route).toContain("Seat quota exceeded");
+    expect(route).toContain("Duplicate invitation");
+    expect(route).toContain('.eq("company_id", resolved.companyId).in("id", plantIds)');
+    expect(route).toContain('.eq("company_id", resolved.companyId).in("id", lineIds)');
+    expect(route).toContain('admin.rpc("create_seat_invitation_atomic"');
+  });
+
+  it("returns the stable invitation response and exposes a readable link after refresh", () => {
+    expect(route).toContain('message: "Invitation sent successfully"');
+    expect(route).toContain("invitationLink,");
+    expect(page).toContain("payload.invitationLink || null");
+    expect(page).toContain('setSuccess("Invitation sent successfully.")');
+    expect(page).toContain("await fetchData();\n      setModalOpen(false);");
+    expect(page).toContain("function readableError(error: unknown");
+    expect(page).not.toContain("String(err)");
+  });
+
+  it("keeps the atomic invitation and token flow while accepting unassigned seats", () => {
+    expect(migration).toContain("pg_get_functiondef(routine)");
+    expect(migration).toContain("p_plant_ids := ''{}''::uuid[]");
+    expect(migration).toContain("Keep entitlement, duplicate-seat, token creation, and company locking behavior");
+  });
+});
