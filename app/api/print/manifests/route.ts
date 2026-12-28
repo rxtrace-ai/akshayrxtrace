@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, canUsePlant } from '@/lib/phase1/auth';
+import { phase1Context, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
 import { createPrintManifestSelection } from '@/lib/printCenter/selection';
 
 export const runtime = 'nodejs';
@@ -11,17 +11,20 @@ export async function GET() {
   const admin = getSupabaseAdmin();
   const { data, error } = await admin.from('print_manifests').select('*').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(100);
   if (error) return NextResponse.json({ error: 'Unable to load print manifests' }, { status: 500 });
-  const ids = (data || []).map((item) => item.id);
+  const visible: any[] = [];
+  for (const item of data || []) if (await canUsePlant(context, item.plant_id) && (!item.production_line_id || await canUseLine(context, item.plant_id, item.production_line_id))) visible.push(item);
+  const ids = visible.map((item) => item.id);
   const { data: events, error: eventError } = ids.length ? await admin.from('print_manifest_events').select('*').eq('company_id', context.companyId).in('manifest_id', ids).order('event_time', { ascending: true }) : { data: [], error: null };
   if (eventError) return NextResponse.json({ error: 'Unable to load print audit history' }, { status: 500 });
   const byManifest = new Map<string, any[]>();
   for (const event of events || []) byManifest.set(event.manifest_id, [...(byManifest.get(event.manifest_id) || []), event]);
-  return NextResponse.json({ items: (data || []).map((item) => ({ ...item, events: byManifest.get(item.id) || [] })) });
+  return NextResponse.json({ items: visible.map((item) => ({ ...item, events: byManifest.get(item.id) || [] })) });
 }
 
 export async function POST(req: Request) {
   const { context, response } = await phase1Context();
   if (!context) return response!;
+  if (!hasPermission(context, 'print.execute')) return NextResponse.json({ error: 'Your role cannot create print jobs.' }, { status: 403 });
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }
   const format = String(body?.format || '').toLowerCase();
@@ -48,6 +51,7 @@ export async function POST(req: Request) {
     const { data: line, error: lineError } = await admin.from('plant_production_lines').select('id,name').eq('company_id', context.companyId).eq('plant_id', plantId).eq('id', productionLineId).eq('is_active', true).maybeSingle();
     if (lineError) return NextResponse.json({ error: 'Unable to verify production line' }, { status: 500 });
     if (!line) return NextResponse.json({ error: 'Production line does not belong to the selected plant' }, { status: 400 });
+    if (!await canUseLine(context, plantId, productionLineId)) return NextResponse.json({ error: 'Production line access denied' }, { status: 403 });
     selectedLine = line;
   }
   const batchId = body?.generation_batch_id ? String(body.generation_batch_id) : null;

@@ -12,8 +12,11 @@ import { getApiErrorMessage } from "@/lib/api/clientError";
 type PlantRow = {
   id: string;
   name: string;
+  plant_code?: string | null;
   street_address: string;
   city_state: string;
+  timezone?: string | null;
+  contact_email?: string | null;
   location_description?: string | null;
   status: "active" | "deactivated";
   activated_at: string | null;
@@ -27,7 +30,8 @@ type PlantSummary = {
   blocked?: boolean;
   reason?: string | null;
 };
-type LineRow = { id: string; plant_id: string; name: string; is_active: boolean };
+type LineRow = { id: string; plant_id: string; name: string; line_code?: string | null; is_active: boolean; printer_count?: number; assigned_user_count?: number };
+type LineDetails = LineRow & { assigned_users: Array<{ seats?: { full_name?: string | null; email?: string | null; role?: string | null } | null }>; printer_profiles: Array<{ id: string; printer_name: string; model?: string | null; is_active: boolean }> };
 
 export default function DashboardPlantsPage() {
   const [plants, setPlants] = useState<PlantRow[]>([]);
@@ -39,18 +43,26 @@ export default function DashboardPlantsPage() {
   const { data: subscriptionSummary } = useSubscriptionSummary();
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
+  const [editingPlantId, setEditingPlantId] = useState('');
   const [form, setForm] = useState({
     name: "",
     street_address: "",
     city_state: "",
     location_description: "",
+    plant_code: "",
+    timezone: "",
+    contact_email: "",
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [linePlantId, setLinePlantId] = useState("");
   const [lines, setLines] = useState<LineRow[]>([]);
+  const [linesByPlant, setLinesByPlant] = useState<Record<string, LineRow[]>>({});
   const [lineName, setLineName] = useState("");
+  const [lineCode, setLineCode] = useState("");
+  const [editingLineId, setEditingLineId] = useState("");
+  const [lineDetails, setLineDetails] = useState<LineDetails | null>(null);
 
   const fetchLines = useCallback(async (plantId: string) => {
     if (!plantId) { setLines([]); return; }
@@ -58,26 +70,35 @@ export default function DashboardPlantsPage() {
     const body = await res.json();
     if (!res.ok) throw new Error(body.error || 'Unable to load production lines');
     setLines(body.items || []);
+    setLinesByPlant((previous) => ({ ...previous, [plantId]: body.items || [] }));
   }, []);
   useEffect(() => { fetchLines(linePlantId).catch((err) => setError(err.message)); }, [linePlantId, fetchLines]);
   async function saveLine() {
     if (!linePlantId || !lineName.trim()) return;
     setSaving(true); setError('');
     try {
-      const response = await fetch('/api/user/plants/lines', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ plant_id:linePlantId, name:lineName.trim() }) });
+      const response = await fetch('/api/user/plants/lines', { method:editingLineId ? 'PATCH' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(editingLineId ? { id:editingLineId, name:lineName.trim(), line_code:lineCode.trim() || null } : { plant_id:linePlantId, name:lineName.trim(), line_code:lineCode.trim() || null }) });
       const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to save line');
-      setLineName(''); setMessage(`Production line ${body.item.name} added.`); await fetchLines(linePlantId);
+      setLineName(''); setLineCode(''); setEditingLineId(''); setMessage(`Production line ${body.item.name} saved.`); await fetchLines(linePlantId);
     } catch (err: any) { setError(err.message || 'Unable to save line'); }
     finally { setSaving(false); }
   }
-  async function disableLine(line: LineRow) {
+  async function setLineActive(line: LineRow) {
     setSaving(true); setError('');
     try {
-      const response = await fetch('/api/user/plants/lines', { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ id:line.id, is_active:false }) });
-      const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to disable line');
-      await fetchLines(linePlantId);
-    } catch (err: any) { setError(err.message || 'Unable to disable line'); }
+      const response = await fetch('/api/user/plants/lines', { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ id:line.id, is_active:!line.is_active }) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to update line');
+      await fetchLines(line.plant_id);
+    } catch (err: any) { setError(err.message || 'Unable to update line'); }
     finally { setSaving(false); }
+  }
+  async function showLineDetails(line: LineRow) {
+    try {
+      const response = await fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(line.plant_id)}&line_id=${encodeURIComponent(line.id)}`);
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'Unable to load line details');
+      setLineDetails(body.item);
+    } catch (err: any) { setError(err.message || 'Unable to load line details'); }
   }
 
   const readPayload = async (response: Response): Promise<Record<string, any>> => {
@@ -98,6 +119,13 @@ export default function DashboardPlantsPage() {
       }
       const plantRows = Array.isArray(payload.plants) ? payload.plants : [];
       setPlants(plantRows);
+      const lineResults = await Promise.all(plantRows.map(async (plant: PlantRow) => {
+        const response = await fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plant.id)}`, { cache: 'no-store' });
+        const linePayload = await response.json();
+        if (!response.ok) throw new Error(linePayload.error || 'Unable to load plant production lines');
+        return [plant.id, linePayload.items || []] as const;
+      }));
+      setLinesByPlant(Object.fromEntries(lineResults));
       const activeCount = payload.summary?.active ?? plantRows.filter((p: any) => p?.status === "active").length;
       const allocated = subscriptionSummary?.entitlement?.limits?.plant ?? payload.summary?.allocated ?? 0;
       const remaining = subscriptionSummary?.entitlement?.remaining?.plant ?? payload.summary?.remaining ?? Math.max(allocated - activeCount, 0);
@@ -134,14 +162,15 @@ export default function DashboardPlantsPage() {
 
   const handleActivate = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const editing = Boolean(editingPlantId);
     setSaving(true);
     setError("");
     setMessage("");
     try {
       const res = await fetch("/api/user/plants", {
-        method: "POST",
+        method: editingPlantId ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(form),
+        body: JSON.stringify(editingPlantId ? { ...form, id: editingPlantId, address: form.street_address } : form),
       });
       const payload = await readPayload(res);
       if (!res.ok) {
@@ -149,9 +178,10 @@ export default function DashboardPlantsPage() {
       }
       const plantName = typeof payload.plant?.name === "string" ? payload.plant.name.trim() : "";
       const plantStatus = typeof payload.plant?.status === "string" ? payload.plant.status.trim() : "";
-      setForm({ name: "", street_address: "", city_state: "", location_description: "" });
+      setForm({ name: "", street_address: "", city_state: "", location_description: "", plant_code: "", timezone: "", contact_email: "" });
+      setEditingPlantId('');
       setModalOpen(false);
-      setMessage(plantName
+      setMessage(editing ? 'Plant details updated.' : plantName
         ? `${plantName} ${plantStatus ? `(${plantStatus}) ` : ""}activated successfully.`
         : "Plant activated successfully.");
       await fetchPlants();
@@ -171,7 +201,7 @@ export default function DashboardPlantsPage() {
             All plants belong to your company tenant. Activate new plants when your subscription allows.
           </p>
         </div>
-        <Button onClick={() => setModalOpen(true)} disabled={Boolean(summary.blocked)}>
+        <Button onClick={() => { setEditingPlantId(''); setModalOpen(true); }} disabled={Boolean(summary.blocked)}>
           Activate Plant
         </Button>
       </div>
@@ -226,31 +256,25 @@ export default function DashboardPlantsPage() {
               <table className="w-full text-left text-sm">
                 <thead className="text-xs uppercase text-gray-400">
                   <tr>
-                    <th className="px-2 py-2">Name</th>
-                    <th className="px-2 py-2">Lines</th>
+                    <th className="px-2 py-2">Plant / Status</th>
+                    <th className="px-2 py-2">Production Lines</th>
                     <th className="px-2 py-2">Address</th>
                     <th className="px-2 py-2">Location</th>
-                    <th className="px-2 py-2">Status</th>
+                    <th className="px-2 py-2">Actions</th>
                     <th className="px-2 py-2">Activated</th>
                   </tr>
                 </thead>
                 <tbody>
                   {plants.map((plant) => (
                     <tr key={plant.id} className="border-t border-gray-100">
-                      <td className="px-2 py-2">{plant.name}</td>
-                      <td className="px-2 py-2"><Button size="sm" variant="outline" onClick={() => setLinePlantId(plant.id)}>Production lines</Button></td>
+                      <td className="px-2 py-2">{plant.name}<div className="text-xs text-gray-500">{plant.plant_code || 'No code'} · {plant.timezone || 'Timezone not set'}</div><Badge className={plant.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-700'}>{plant.status}</Badge></td>
+                      <td className="px-2 py-2 align-top"><div className="space-y-1">{(linesByPlant[plant.id] || []).length ? (linesByPlant[plant.id] || []).map((line) => <div key={line.id} className="text-xs"><span className="font-medium">{line.name}</span>{line.line_code ? ` · ${line.line_code}` : ''}<span className="text-gray-500"> · {line.is_active ? 'Active' : 'Inactive'} · {line.printer_count || 0} printers · {line.assigned_user_count || 0} users</span></div>) : <span className="text-xs text-gray-500">No production lines</span>}<Button size="sm" variant="outline" onClick={() => setLinePlantId(plant.id)}>Manage lines</Button></div></td>
                       <td className="px-2 py-2">
                         {plant.street_address}, {plant.city_state}
                       </td>
                       <td className="px-2 py-2">{plant.location_description || "-"}</td>
                       <td className="px-2 py-2">
-                        <Badge
-                          className={
-                            plant.status === "active" ? "bg-green-100 text-green-700" : "bg-gray-100 text-gray-700"
-                          }
-                        >
-                          {plant.status}
-                        </Badge>
+                        <Button size="sm" variant="outline" onClick={() => { setEditingPlantId(plant.id); setForm({ name: plant.name, street_address: plant.street_address || '', city_state: plant.city_state || '', location_description: plant.location_description || '', plant_code: plant.plant_code || '', timezone: plant.timezone || '', contact_email: plant.contact_email || '' }); setModalOpen(true); }}>Edit plant</Button>
                       </td>
                       <td className="px-2 py-2">
                         {plant.activated_at
@@ -269,17 +293,19 @@ export default function DashboardPlantsPage() {
       {linePlantId && <Card>
         <CardHeader><CardTitle>Production lines · {plants.find((plant) => plant.id === linePlantId)?.name}</CardTitle></CardHeader>
         <CardContent className="space-y-3">
-          <div className="flex gap-2"><Input aria-label="Production line name" placeholder="Line name" value={lineName} onChange={(event) => setLineName(event.target.value)} /><Button disabled={saving || !lineName.trim()} onClick={() => void saveLine()}>Add line</Button></div>
-          {lines.map((line) => <div key={line.id} className="flex items-center justify-between border-b py-2"><span>{line.name}</span><Button variant="outline" size="sm" disabled={saving} onClick={() => void disableLine(line)}>Disable</Button></div>)}
+          <div className="flex flex-wrap gap-2"><Input aria-label="Production line name" placeholder="Line name" value={lineName} onChange={(event) => setLineName(event.target.value)} /><Input aria-label="Production line code" placeholder="Line code (optional)" value={lineCode} onChange={(event) => setLineCode(event.target.value)} /><Button disabled={saving || !lineName.trim()} onClick={() => void saveLine()}>{editingLineId ? 'Save line' : 'Add Production Line'}</Button>{editingLineId && <Button variant="ghost" onClick={() => { setEditingLineId(''); setLineName(''); setLineCode(''); }}>Cancel edit</Button>}</div>
+          {lines.map((line) => <div key={line.id} className="flex flex-wrap items-center justify-between gap-2 border-b py-2"><span>{line.name}{line.line_code ? ` · ${line.line_code}` : ''}<span className="ml-2 text-xs text-gray-500">{line.is_active ? 'Active' : 'Inactive'} · {line.printer_count || 0} printers · {line.assigned_user_count || 0} users</span></span><div className="flex gap-2"><Button variant="outline" size="sm" disabled={saving} onClick={() => { setEditingLineId(line.id); setLineName(line.name); setLineCode(line.line_code || ''); }}>Edit</Button><Button variant="outline" size="sm" disabled={saving} onClick={() => void setLineActive(line)}>{line.is_active ? 'Deactivate' : 'Activate'}</Button><Button variant="outline" size="sm" onClick={() => void showLineDetails(line)}>View users and printers</Button></div></div>)}
           {!lines.length && <p className="text-sm text-gray-500">No production lines configured for this plant.</p>}
         </CardContent>
       </Card>}
+
+      {lineDetails && <Card><CardHeader><CardTitle>{lineDetails.name} · assigned users and printer profiles</CardTitle></CardHeader><CardContent className="grid gap-4 md:grid-cols-2"><div><h3 className="mb-2 font-medium">Assigned users</h3>{lineDetails.assigned_users.length ? lineDetails.assigned_users.map((assignment, index) => <div className="border-b py-1 text-sm" key={`${assignment.seats?.email || index}`}>{assignment.seats?.full_name || assignment.seats?.email || 'User'}{assignment.seats?.role ? ` · ${assignment.seats.role}` : ''}</div>) : <p className="text-sm text-gray-500">No users assigned.</p>}</div><div><h3 className="mb-2 font-medium">Printer profiles</h3>{lineDetails.printer_profiles.length ? lineDetails.printer_profiles.map((printer) => <div className="border-b py-1 text-sm" key={printer.id}>{printer.printer_name}{printer.model ? ` · ${printer.model}` : ''} · {printer.is_active ? 'Active' : 'Inactive'}</div>) : <p className="text-sm text-gray-500">No printer profiles assigned.</p>}</div><Button variant="ghost" onClick={() => setLineDetails(null)}>Close details</Button></CardContent></Card>}
 
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4">
           <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-lg">
             <div className="flex items-center justify-between">
-              <h2 className="text-xl font-semibold">Activate Plant</h2>
+              <h2 className="text-xl font-semibold">{editingPlantId ? 'Edit Plant' : 'Activate Plant'}</h2>
               <button
                 className="text-gray-500 hover:text-gray-800"
                 onClick={() => setModalOpen(false)}
@@ -299,6 +325,7 @@ export default function DashboardPlantsPage() {
                   required
                 />
               </div>
+              <div className="grid gap-3 sm:grid-cols-2"><div className="space-y-1"><label className="text-sm font-medium text-gray-700">Plant Code</label><Input value={form.plant_code} onChange={(event) => setForm((prev) => ({ ...prev, plant_code: event.target.value }))} /></div><div className="space-y-1"><label className="text-sm font-medium text-gray-700">Timezone</label><Input placeholder="e.g. Asia/Kolkata" value={form.timezone} onChange={(event) => setForm((prev) => ({ ...prev, timezone: event.target.value }))} /></div></div>
               <div className="space-y-1">
                 <label className="text-sm font-medium text-gray-700">Complete Address</label>
                 <Textarea
@@ -329,6 +356,7 @@ export default function DashboardPlantsPage() {
                   placeholder="E.g., Warehouse 3 / Site A"
                 />
               </div>
+              <div className="space-y-1"><label className="text-sm font-medium text-gray-700">Contact Email</label><Input type="email" value={form.contact_email} onChange={(event) => setForm((prev) => ({ ...prev, contact_email: event.target.value }))} /></div>
               {error && (
                 <p className="text-sm text-red-600">{error}</p>
               )}
@@ -337,7 +365,7 @@ export default function DashboardPlantsPage() {
                   Cancel
                 </Button>
                 <Button type="submit" disabled={saving || Boolean(summary.blocked)}>
-                  {saving ? "Activating..." : "Activate Plant"}
+                  {saving ? "Saving..." : editingPlantId ? "Save Plant" : "Activate Plant"}
                 </Button>
               </div>
             </form>

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, canUsePlant } from '@/lib/phase1/auth';
+import { phase1Context, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
 import { canSavePrinterProfile, validatePrinterProfile } from '@/lib/printCenter/printer';
 
 export async function GET() {
@@ -8,12 +8,15 @@ export async function GET() {
   if (!context) return response!;
   const { data, error } = await getSupabaseAdmin().from('print_printer_profiles').select('*').eq('company_id', context.companyId).eq('is_active', true).order('plant_id').order('production_line').order('printer_name');
   if (error) return NextResponse.json({ error: 'Unable to load printer profiles' }, { status: 500 });
-  return NextResponse.json({ items: data || [] });
+  const items: any[] = [];
+  for (const item of data || []) if (await canUsePlant(context, item.plant_id) && await canUseLine(context, item.plant_id, item.production_line_id)) items.push(item);
+  return NextResponse.json({ items });
 }
 
 export async function POST(req: Request) {
   const { context, response } = await phase1Context();
   if (!context) return response!;
+  if (!hasPermission(context, 'print.manage')) return NextResponse.json({ error: 'Your role cannot manage printer profiles.' }, { status: 403 });
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }
   const plantId = body.plant_id ? String(body.plant_id) : null;
@@ -23,6 +26,7 @@ export async function POST(req: Request) {
   const admin = getSupabaseAdmin();
   const { data: selectedLine } = await admin.from('plant_production_lines').select('id,name').eq('company_id', context.companyId).eq('plant_id', plantId).eq('id', lineId).eq('is_active', true).maybeSingle();
   if (!selectedLine) return NextResponse.json({ error: 'Production line does not belong to the selected plant' }, { status: 400 });
+  if (!await canUseLine(context, plantId, lineId)) return NextResponse.json({ error: 'Production line access denied' }, { status: 403 });
   const line = String(selectedLine.name);
   const name = String(body.printer_name || '').trim();
   const connection = String(body.connection_type || '');
@@ -47,6 +51,7 @@ export async function POST(req: Request) {
 export async function PATCH(req: Request) {
   const { context, response } = await phase1Context();
   if (!context) return response!;
+  if (!hasPermission(context, 'print.manage')) return NextResponse.json({ error: 'Your role cannot manage printer profiles.' }, { status: 403 });
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ error:'Invalid JSON body' }, { status:400 }); }
   const id = String(body?.id || '');
@@ -55,6 +60,7 @@ export async function PATCH(req: Request) {
   const admin = getSupabaseAdmin();
   const { data: existing } = await admin.from('print_printer_profiles').select('*').eq('company_id',context.companyId).eq('id',id).maybeSingle();
   if (!existing) return NextResponse.json({ error:'Printer profile is unavailable in this company' }, { status:404 });
+  if (!await canUseLine(context, existing.plant_id, existing.production_line_id)) return NextResponse.json({ error:'Production line access denied' }, { status:403 });
   const patch: Record<string, unknown> = { updated_at:new Date().toISOString() };
   if (body?.is_active === false) patch.is_active = false;
   if (['connected','failed','offline'].includes(status)) { patch.last_connection_status = status; patch.last_connection_at = new Date().toISOString(); }

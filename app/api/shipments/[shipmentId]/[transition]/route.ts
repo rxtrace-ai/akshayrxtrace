@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, canUsePlant } from '@/lib/phase1/auth';
+import { phase1Context, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
 import { receivingEvent, shippingEvent } from '@/lib/traceability/shipment';
 
 export const runtime = 'nodejs';
@@ -10,6 +10,8 @@ export async function POST(req: Request, { params }: { params: Promise<{ shipmen
   if (!context) return response!;
   const { shipmentId, transition } = await params;
   if (!['dispatch', 'receive'].includes(transition)) return NextResponse.json({ success: false, errors: ['Unknown shipment transition'] }, { status: 404 });
+  const permission = transition === 'dispatch' ? 'shipment.dispatch' : 'shipment.receive';
+  if (!hasPermission(context, permission)) return NextResponse.json({ success: false, errors: ['Your role cannot perform this shipment action. Ask a company or plant manager for access.'] }, { status: 403 });
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ success: false, errors: ['Invalid JSON body'] }, { status: 400 }); }
   const requestId = String(body?.request_id || req.headers.get('idempotency-key') || '').trim();
@@ -17,10 +19,11 @@ export async function POST(req: Request, { params }: { params: Promise<{ shipmen
 
   const admin = getSupabaseAdmin();
   const { data: shipment, error } = await admin.from('shipments')
-    .select('id,company_id,plant_id,shipment_number,destination_name,destination_gln,country_code,profile_key,status,shipment_pallets(pallets(id,sscc))')
+    .select('id,company_id,plant_id,production_line_id,shipment_number,destination_name,destination_gln,country_code,profile_key,status,shipment_pallets(pallets(id,sscc))')
     .eq('id', shipmentId).eq('company_id', context.companyId).maybeSingle();
   if (error || !shipment) return NextResponse.json({ success: false, requestId, status: 'not_found', errors: ['Shipment not found'] }, { status: 404 });
   if (!await canUsePlant(context, shipment.plant_id)) return NextResponse.json({ success: false, requestId, status: 'forbidden', errors: ['Plant access denied'] }, { status: 403 });
+  if (shipment.production_line_id && !await canUseLine(context, shipment.plant_id, shipment.production_line_id)) return NextResponse.json({ success: false, requestId, status: 'forbidden', errors: ['Production line access denied'] }, { status: 403 });
   const palletSsccs = (shipment.shipment_pallets || []).map((link: any) => String(link.pallets?.sscc || '')).filter(Boolean);
   if (!palletSsccs.length) return NextResponse.json({ success: false, requestId, status: 'incomplete', errors: ['Shipment has no linked pallets'] }, { status: 422 });
   const eventTime = new Date().toISOString();

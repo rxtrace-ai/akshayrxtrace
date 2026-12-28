@@ -1,11 +1,12 @@
 import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
 import { supabaseServer } from "@/lib/supabase/server";
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { resolveCompanyForUser } from "@/lib/company/resolve";
 import { getPlantEntitlement } from "@/lib/plants/entitlement";
 
 const PLANT_FIELDS =
-  "id, name, street_address, city_state, location_description, status, activated_at, created_at, updated_at";
+  "id, name, plant_code, street_address, city_state, address, city, state, country, timezone, contact_name, contact_email, contact_phone, location_description, status, activated_at, created_at, updated_at";
 
 export async function GET() {
   const supabase = await supabaseServer();
@@ -103,5 +104,26 @@ export async function POST(req: Request) {
 
   const rpcPayload = Array.isArray(data) ? data[0] : data;
   return apiJson(rpcPayload ?? { success: true });
+}
+
+export async function PATCH(req: Request) {
+  const supabase = await supabaseServer();
+  const { data: { user }, error: authError } = await supabase.auth.getUser();
+  if (authError || !user) return apiJson({ error: 'Unauthorized' }, { status: 401 });
+  const resolved = await resolveCompanyForUser(supabase, user.id, 'id');
+  if (!resolved || !resolved.isOwner) return apiJson({ error: 'Company owner access required' }, { status: 403 });
+  const body = await req.json().catch(() => ({}));
+  const id = String(body.id || '');
+  const name = body.name === undefined ? undefined : String(body.name).trim();
+  if (!id || (name !== undefined && !name)) return apiJson({ error: 'Plant ID and a valid name are required' }, { status: 400 });
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (name !== undefined) patch.name = name;
+  for (const key of ['plant_code','address','city','state','country','timezone','contact_name','contact_email','contact_phone','street_address','city_state','location_description'] as const) {
+    if (body[key] !== undefined) patch[key] = body[key] ? String(body[key]).trim() : null;
+  }
+  const { data, error } = await getSupabaseAdmin().from('plants').update(patch).eq('company_id', resolved.companyId).eq('id', id).select(PLANT_FIELDS).maybeSingle();
+  if (error) return apiJson({ error: error.code === '23505' ? 'Plant code already exists in this company' : 'Unable to update plant' }, { status: error.code === '23505' ? 409 : 500 });
+  if (!data) return apiJson({ error: 'Plant not found' }, { status: 404 });
+  return apiJson({ success: true, plant: data });
 }
 

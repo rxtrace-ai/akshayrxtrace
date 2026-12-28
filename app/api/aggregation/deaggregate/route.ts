@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1ScanContext } from '@/lib/phase1/auth';
+import { phase1ScanContext, hasPermission } from '@/lib/phase1/auth';
 
 export const runtime = 'nodejs';
 
@@ -9,6 +9,7 @@ const levelMap = { unit: 'unit', box: 'box', carton: 'carton' } as const;
 export async function POST(req: Request) {
   const { context, response } = await phase1ScanContext(req);
   if (!context) return response!;
+  if (!hasPermission(context, 'aggregation.deaggregate')) return NextResponse.json({ error: 'Your role cannot deaggregate traceability items.' }, { status: 403 });
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }
   const level = String(body?.parent_level || '') as keyof typeof levelMap;

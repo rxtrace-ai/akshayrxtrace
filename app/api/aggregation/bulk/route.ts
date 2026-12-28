@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1ScanContext } from '@/lib/phase1/auth';
+import { phase1ScanContext, hasPermission, canUseLine } from '@/lib/phase1/auth';
 import { isValidSscc } from '@/lib/offline/packline';
 
 export const runtime = 'nodejs';
@@ -114,7 +114,10 @@ async function validate(level: Level, input: Array<{ parent: string; child: stri
 
 export async function POST(req: Request) {
   const { context, response } = await phase1ScanContext(req); if (!context) return response!;
+  if (!hasPermission(context, 'aggregation.perform')) return NextResponse.json({ error: 'Your role cannot perform aggregation work.' }, { status: 403 });
   const form = await req.formData().catch(() => null); if (!form) return NextResponse.json({ error: 'Upload a CSV file.' }, { status: 400 });
+  const plantId = String(form.get('plant_id') || ''), lineId = String(form.get('production_line_id') || '');
+  if (!plantId || !lineId || !await canUseLine(context, plantId, lineId)) return NextResponse.json({ error: 'Select a plant and permitted production line for aggregation.' }, { status: 403 });
   const level = String(form.get('level') || '') as Level, commit = form.get('commit') === 'true';
   if (!(level in config)) return NextResponse.json({ error: 'Select a valid aggregation level.' }, { status: 400 });
   const file = form.get('file'); let input: Array<{ parent: string; child: string; raw: string[] }> = [];
@@ -137,8 +140,16 @@ export async function POST(req: Request) {
     for (const row of result.filter((r) => r.status === 'accepted')) groups.set(row.parent, [...(groups.get(row.parent) || []), row]);
     const operations = [...groups].flatMap(([parent, rows]) => Array.from({ length: Math.ceil(rows.length / 500) }, (_, index) => ({ parent, offset: index * 500, slice: rows.slice(index * 500, (index + 1) * 500) })));
     for (let index = 0; index < operations.length; index += 8) {
-      const completed = await Promise.all(operations.slice(index, index + 8).map(async ({ parent, offset, slice }) => ({ slice, result: await getSupabaseAdmin().rpc('phase1_aggregate_with_event', { p_company_id: context.companyId, p_level: level, p_parent_code: parent, p_child_codes: slice.map((r) => r.child), p_action: 'ADD', p_reason: null, p_request_id: `${requestId}:${parent}:${offset}`.slice(0, 160), p_actor_id: context.userId, p_device_id: context.handsetId || null, p_plant_id: null, p_event_time: new Date().toISOString() }) })));
-      for (const item of completed) if (item.result.error) for (const row of item.slice) { row.status = 'rejected'; row.reason = item.result.error.message.includes('ALREADY_AGGREGATED') ? 'Child already assigned to another parent.' : item.result.error.message.includes('INCOMPATIBLE_PRODUCT') ? 'Wrong SKU, GTIN, batch, or expiry.' : 'Commit failed; retry this row.'; failed.push(row); } else committed += item.slice.length;
+      const completed = await Promise.all(operations.slice(index, index + 8).map(async ({ parent, offset, slice }) => ({ slice, result: await getSupabaseAdmin().rpc('phase1_aggregate_with_event', { p_company_id: context.companyId, p_level: level, p_parent_code: parent, p_child_codes: slice.map((r) => r.child), p_action: 'ADD', p_reason: null, p_request_id: `${requestId}:${parent}:${offset}`.slice(0, 160), p_actor_id: context.userId, p_device_id: context.handsetId || null, p_plant_id: plantId, p_event_time: new Date().toISOString() }) })));
+      for (let operationIndex = 0; operationIndex < completed.length; operationIndex++) {
+        const item = completed[operationIndex];
+        if (item.result.error) for (const row of item.slice) { row.status = 'rejected'; row.reason = item.result.error.message.includes('ALREADY_AGGREGATED') ? 'Child already assigned to another parent.' : item.result.error.message.includes('INCOMPATIBLE_PRODUCT') ? 'Wrong SKU, GTIN, batch, or expiry.' : 'Commit failed; retry this row.'; failed.push(row); }
+        else {
+          committed += item.slice.length;
+          const operation = operations[index + operationIndex];
+          await getSupabaseAdmin().from('traceability_events').update({ production_line_id: lineId }).eq('company_id', context.companyId).eq('event_type', 'aggregation').eq('request_id', `${requestId}:${operation.parent}:${operation.offset}`.slice(0, 160));
+        }
+      }
     }
   }
   return NextResponse.json({ request_id: requestId, total: result.length, validated: result.filter((r) => r.status === 'accepted').length, accepted: result.filter((r) => r.status === 'accepted').length, rejected: result.filter((r) => r.status === 'rejected').length, committed, failed: failed.length, pending: 0, rows: result });

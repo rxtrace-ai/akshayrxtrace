@@ -9,6 +9,7 @@ import { UsageType } from '@/lib/entitlement/usageTypes';
 import { computeGs1CheckDigit } from '@/app/lib/sscc';
 import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } from '@/lib/user/idempotency';
 import { createCodeGenerationBatch, updateCodeGenerationBatch } from '@/lib/codeGeneration/batches';
+import { phase1Context, hasPermission } from '@/lib/phase1/auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -198,6 +199,9 @@ async function consumeLevelQuota(params: {
 async function generate(req: Request) {
   let batchLog: { id: string; batchNo: string } | null = null;
   try {
+    const { context, response: authResponse } = await phase1Context();
+    if (!context) return authResponse!;
+    if (!hasPermission(context, 'sscc.generate')) return NextResponse.json({ success: false, error: { code: 'FORBIDDEN', message: 'Your role cannot generate SSCCs.' } }, { status: 403 });
     const supabase = getSupabaseAdmin();
     const server = await supabaseServer();
     const {

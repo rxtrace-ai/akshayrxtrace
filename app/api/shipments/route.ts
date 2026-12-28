@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, canUsePlant } from '@/lib/phase1/auth';
+import { phase1Context, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
 import { isEveryPalletHierarchyComplete, isShipmentHierarchyComplete } from '@/lib/traceability/shipment';
 
 export const runtime = 'nodejs';
@@ -51,12 +51,15 @@ export async function GET() {
     .select('*,shipment_pallets(pallet_id,pallets(id,sscc)),traceability_events(id,event_type,event_time,request_id)')
     .eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(200);
   if (error) return NextResponse.json({ success: false, errors: ['Unable to load shipments'] }, { status: 500 });
-  return NextResponse.json({ success: true, data: { items: data || [] }, errors: [] });
+  const items: any[] = [];
+  for (const item of data || []) if (await canUsePlant(context, item.plant_id)) items.push(item);
+  return NextResponse.json({ success: true, data: { items }, errors: [] });
 }
 
 export async function POST(req: Request) {
   const { context, response } = await phase1Context();
   if (!context) return response!;
+  if (!hasPermission(context, 'shipment.create')) return NextResponse.json({ success: false, errors: ['Your role cannot create shipments. Ask a company or plant manager for access.'] }, { status: 403 });
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ success: false, errors: ['Invalid JSON body'] }, { status: 400 }); }
   const requestId = String(body?.request_id || req.headers.get('idempotency-key') || '').trim();
@@ -65,15 +68,17 @@ export async function POST(req: Request) {
   const rawPalletIds = Array.isArray(body?.pallet_ids) ? body.pallet_ids.map((id: unknown) => String(id)) : [];
   const palletIds: string[] = Array.from(new Set<string>(rawPalletIds as string[])).sort();
   const plantId = body?.plant_id ? String(body.plant_id) : null;
+  const productionLineId = body?.production_line_id ? String(body.production_line_id) : null;
   if (!requestId || requestId.length > 120 || !shipmentNumber || shipmentNumber.length > 120 || !destinationName || destinationName.length > 200 || !palletIds.length || palletIds.length > 500 || rawPalletIds.length !== palletIds.length) {
     return NextResponse.json({ success: false, errors: ['Request ID, shipment number, destination and unique pallet IDs are required'] }, { status: 400 });
   }
   if (!await canUsePlant(context, plantId)) return NextResponse.json({ success: false, errors: ['Plant access denied'] }, { status: 403 });
+  if (!productionLineId || !await canUseLine(context, plantId, productionLineId)) return NextResponse.json({ success: false, errors: ['Select a permitted source plant and production line'] }, { status: 403 });
 
   const countryCode = body?.country_code ? String(body.country_code).toUpperCase() : null;
   const profileKey = body?.profile_key ? String(body.profile_key) : null;
   const destinationGln = body?.destination_gln ? String(body.destination_gln) : null;
-  const requestHash = createHash('sha256').update(JSON.stringify({ shipmentNumber, destinationName, destinationGln, plantId, countryCode, profileKey, palletIds })).digest('hex');
+  const requestHash = createHash('sha256').update(JSON.stringify({ shipmentNumber, destinationName, destinationGln, plantId, productionLineId, countryCode, profileKey, palletIds })).digest('hex');
   const admin = getSupabaseAdmin();
   const { data: replay, error: replayError } = await admin.from('shipments').select('*,shipment_pallets(pallet_id,pallets(sscc))')
     .eq('company_id', context.companyId).eq('request_id', requestId).maybeSingle();
@@ -158,7 +163,7 @@ export async function POST(req: Request) {
   if (!isShipmentHierarchyComplete(counts) || !isEveryPalletHierarchyComplete(countsByPallet)) return NextResponse.json({ success: false, requestId, status: 'incomplete', data: { counts, pallets: Object.fromEntries(countsByPallet) }, errors: ['Every selected pallet must contain at least one carton, box, and unit'] }, { status: 422 });
 
   const { data: shipment, error: insertError } = await admin.from('shipments').insert({
-    company_id: context.companyId, plant_id: plantId, shipment_number: shipmentNumber,
+    company_id: context.companyId, plant_id: plantId, production_line_id: productionLineId, shipment_number: shipmentNumber,
     request_id: requestId, request_hash: requestHash, destination_name: destinationName,
     destination_gln: destinationGln, country_code: countryCode, profile_key: profileKey, created_by: context.userId,
   }).select('*').single();

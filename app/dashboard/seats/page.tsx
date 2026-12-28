@@ -25,6 +25,7 @@ type SeatRow = {
   invited_at: string | null;
   activated_at: string | null;
   assigned_plants: Array<{ id: string; name: string | null; status: string | null }>;
+  assigned_lines?: Array<{ id: string; name: string | null; plant_id: string }>;
   invitation: {
     id: string;
     status: string;
@@ -38,6 +39,7 @@ type PlantOption = {
   name: string;
   status: string;
 };
+type LineOption = { id: string; name: string; plant_id: string };
 
 export default function SeatsManagementPage() {
   const [summary, setSummary] = useState<SeatSummary>({
@@ -48,6 +50,11 @@ export default function SeatsManagementPage() {
   });
   const [rows, setRows] = useState<SeatRow[]>([]);
   const [plants, setPlants] = useState<PlantOption[]>([]);
+  const [lines, setLines] = useState<LineOption[]>([]);
+  const [editingSeatId, setEditingSeatId] = useState('');
+  const [editingPlantSeatId, setEditingPlantSeatId] = useState('');
+  const [selectedPlantIds, setSelectedPlantIds] = useState<string[]>([]);
+  const [selectedLineIds, setSelectedLineIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -88,11 +95,46 @@ export default function SeatsManagementPage() {
       setSummary(seatsPayload.summary || { allocated: 0, active: 0, pending: 0, remaining: 0 });
       setRows(seatsPayload.seats || []);
       setPlants(plantsPayload.plants || []);
+      const lineResponses = await Promise.all((plantsPayload.plants || []).map((plant: PlantOption) => fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plant.id)}`, { cache: 'no-store' }).then((response) => response.json())));
+      setLines(lineResponses.flatMap((payload: any) => payload.items || []));
     } catch (err: any) {
       setError(err?.message || "Unable to load seat data");
     } finally {
       setLoading(false);
     }
+  }
+
+  async function saveSeatLines(seatId: string) {
+    setSaving(true); setError(null); setSuccess(null);
+    try {
+      const response = await fetch(`/api/user/seats/${seatId}/lines`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ line_ids: selectedLineIds }) });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Unable to update line assignments.');
+      setEditingSeatId(''); setSuccess('Production-line assignments saved.'); await fetchData();
+    } catch (err: any) { setError(err?.message || 'Unable to update line assignments.'); }
+    finally { setSaving(false); }
+  }
+
+  async function saveSeatPlants(seatId: string) {
+    setSaving(true); setError(null); setSuccess(null);
+    try {
+      const response = await fetch(`/api/user/seats/${seatId}/plants`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ plant_ids: selectedPlantIds }) });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Unable to update plant assignments.');
+      setEditingPlantSeatId(''); setSuccess('Plant assignments saved.'); await fetchData();
+    } catch (err: any) { setError(err?.message || 'Unable to update plant assignments.'); }
+    finally { setSaving(false); }
+  }
+
+  async function updateSeatRole(seatId: string, role: string) {
+    setSaving(true); setError(null); setSuccess(null);
+    try {
+      const response = await fetch('/api/user/seats', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: seatId, role }) });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Unable to update seat role.');
+      setSuccess('Seat role updated.'); await fetchData();
+    } catch (err: any) { setError(err?.message || 'Unable to update seat role.'); }
+    finally { setSaving(false); }
   }
 
   useEffect(() => {
@@ -246,8 +288,10 @@ export default function SeatsManagementPage() {
                   <tr>
                     <th className="px-2 py-2">Name</th>
                     <th className="px-2 py-2">Email</th>
+                    <th className="px-2 py-2">Role</th>
                     <th className="px-2 py-2">Status</th>
                     <th className="px-2 py-2">Plants</th>
+                    <th className="px-2 py-2">Production lines</th>
                     <th className="px-2 py-2">Invite</th>
                     <th className="px-2 py-2">Actions</th>
                   </tr>
@@ -257,11 +301,18 @@ export default function SeatsManagementPage() {
                     <tr key={seat.id} className="border-t border-gray-100">
                       <td className="px-2 py-2">{seat.full_name || "-"}</td>
                       <td className="px-2 py-2">{seat.email || "-"}</td>
-                      <td className="px-2 py-2">{seat.status || "-"}</td>
+                      <td className="px-2 py-2"><select aria-label={`Role for ${seat.email || seat.id}`} className="rounded border px-2 py-1" value={seat.role || 'operator'} disabled={saving || seat.status === 'deactivated'} onChange={(event) => void updateSeatRole(seat.id, event.target.value)}><option value="company_admin">Company Admin</option><option value="plant_manager">Plant Manager</option><option value="line_supervisor">Line Supervisor</option><option value="operator">Operator</option><option value="auditor">Auditor / Viewer</option></select><div className="text-xs text-gray-500">{seat.status || '-'}</div></td>
                       <td className="px-2 py-2">
                         {seat.assigned_plants?.length
                           ? seat.assigned_plants.map((plant) => plant.name || plant.id).join(", ")
                           : "-"}
+                        <div><Button size="sm" variant="outline" onClick={() => { setEditingPlantSeatId(editingPlantSeatId === seat.id ? '' : seat.id); setSelectedPlantIds(seat.assigned_plants.map((plant) => plant.id)); }}>Assign plants</Button></div>
+                        {editingPlantSeatId === seat.id && <div className="mt-2 min-w-48 space-y-1 rounded border p-2">{plants.map((plant) => <label key={plant.id} className="flex gap-2 text-xs"><input type="checkbox" checked={selectedPlantIds.includes(plant.id)} onChange={() => setSelectedPlantIds((old) => old.includes(plant.id) ? old.filter((id) => id !== plant.id) : [...old, plant.id])} />{plant.name}</label>)}<Button size="sm" disabled={saving} onClick={() => void saveSeatPlants(seat.id)}>Save plants</Button></div>}
+                      </td>
+                      <td className="px-2 py-2">
+                        <div>{seat.assigned_lines?.length ? seat.assigned_lines.map((line) => `${line.name || line.id} (${seat.assigned_plants.find((plant) => plant.id === line.plant_id)?.name || 'assigned plant'})`).join(', ') : '-'}</div>
+                        <Button size="sm" variant="outline" onClick={() => { setEditingSeatId(editingSeatId === seat.id ? '' : seat.id); setSelectedLineIds((seat.assigned_lines || []).map((line) => line.id)); }}>Assign lines</Button>
+                        {editingSeatId === seat.id && <div className="mt-2 min-w-48 space-y-1 rounded border p-2">{lines.filter((line) => seat.assigned_plants.some((plant) => plant.id === line.plant_id)).map((line) => <label key={line.id} className="flex gap-2 text-xs"><input type="checkbox" checked={selectedLineIds.includes(line.id)} onChange={() => setSelectedLineIds((old) => old.includes(line.id) ? old.filter((id) => id !== line.id) : [...old, line.id])} />{line.name}</label>)}<Button size="sm" disabled={saving} onClick={() => void saveSeatLines(seat.id)}>Save lines</Button></div>}
                       </td>
                       <td className="px-2 py-2">
                         {seat.invitation
@@ -330,9 +381,11 @@ export default function SeatsManagementPage() {
                     setForm((prev) => ({ ...prev, role: event.target.value }))
                   }
                 >
-                  <option value="admin">Admin</option>
+                  <option value="admin">Company Admin</option>
+                  <option value="plant_manager">Plant Manager</option>
+                  <option value="line_supervisor">Line Supervisor</option>
                   <option value="operator">Operator</option>
-                  <option value="viewer">Viewer</option>
+                  <option value="auditor">Auditor / Viewer</option>
                 </select>
               </div>
               <div className="space-y-2">

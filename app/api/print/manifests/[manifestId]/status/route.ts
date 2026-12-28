@@ -1,12 +1,13 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context } from '@/lib/phase1/auth';
+import { phase1Context, hasPermission } from '@/lib/phase1/auth';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: Request, { params }: { params: Promise<{ manifestId: string }> }) {
   const { context, response } = await phase1Context();
   if (!context) return response!;
+  if (!hasPermission(context, 'print.execute')) return NextResponse.json({ error: 'Your role cannot change print job status.' }, { status: 403 });
   const { manifestId } = await params;
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }

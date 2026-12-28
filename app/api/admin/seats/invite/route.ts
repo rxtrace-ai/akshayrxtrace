@@ -4,9 +4,10 @@ import { supabaseServer } from "@/lib/supabase/server";
 import { resolveCompanyForUser } from "@/lib/company/resolve";
 import { sendInviteEmail } from "@/lib/email";
 
-function normalizeRole(raw: unknown): "admin" | "operator" | "viewer" {
+function normalizeRole(raw: unknown): "admin" | "plant_manager" | "line_supervisor" | "operator" | "auditor" {
   const value = String(raw || "operator").trim().toLowerCase();
-  if (value === "admin" || value === "viewer") return value;
+  if (["admin", "plant_manager", "line_supervisor", "operator", "auditor"].includes(value)) return value as ReturnType<typeof normalizeRole>;
+  if (value === "viewer") return "auditor";
   return "operator";
 }
 
@@ -30,18 +31,17 @@ export async function POST(req: Request) {
   if (!canInvite) {
     const { data: inviterSeat, error: inviterSeatError } = await supabase
       .from("seats")
-      .select("id")
+      .select("id,role")
       .eq("company_id", resolved.companyId)
       .eq("user_id", user.id)
       .eq("status", "active")
-      .eq("role", "admin")
       .maybeSingle();
 
     if (inviterSeatError) {
       return apiJson({ error: inviterSeatError.message }, { status: 500 });
     }
 
-    canInvite = Boolean(inviterSeat?.id);
+    canInvite = Boolean(inviterSeat?.id && ["admin", "company_admin"].includes(String(inviterSeat.role || "").toLowerCase()));
   }
 
   if (!canInvite) {

@@ -1,14 +1,17 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1ScanContext } from '@/lib/phase1/auth';
+import { phase1ScanContext, hasPermission, canUseLine } from '@/lib/phase1/auth';
 
 export const dynamic = 'force-dynamic';
 const levels = { unit: { parent: 'boxes', child: 'labels_units', childCode: 'serial', fk: 'box_id' }, box: { parent: 'cartons', child: 'boxes', childCode: 'sscc', fk: 'carton_id' }, carton: { parent: 'pallets', child: 'cartons', childCode: 'sscc', fk: 'pallet_id' } } as const;
 
 export async function GET(req: Request) {
   const { context, response } = await phase1ScanContext(req); if (!context) return response!;
+  if (!hasPermission(context, 'aggregation.perform')) return NextResponse.json({ error: 'Your role cannot view aggregation work.' }, { status: 403 });
   const url = new URL(req.url), level = url.searchParams.get('level') as keyof typeof levels, parentCode = url.searchParams.get('parent') || '';
+  const plantId = url.searchParams.get('plant_id'), lineId = url.searchParams.get('production_line_id');
   if (!(level in levels) || !parentCode) return NextResponse.json({ error: 'Select a parent and aggregation level.' }, { status: 400 });
+  if (!await canUseLine(context, plantId, lineId)) return NextResponse.json({ error: 'Select a plant and permitted production line.' }, { status: 403 });
   const c = levels[level], admin = getSupabaseAdmin();
   const [parentResult, childResult] = await Promise.all([
     admin.from(c.parent).select('*').eq('company_id', context.companyId).eq('sscc', parentCode).maybeSingle(),

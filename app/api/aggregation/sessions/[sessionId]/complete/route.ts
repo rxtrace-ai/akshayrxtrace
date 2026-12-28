@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1ScanContext, canUsePlant } from '@/lib/phase1/auth';
+import { phase1ScanContext, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
 import { mutationLevelForParent } from '@/lib/aggregation/session';
 
 export const runtime = 'nodejs';
@@ -8,6 +8,7 @@ export const runtime = 'nodejs';
 export async function POST(_req: Request, route: { params: Promise<{ sessionId: string }> }) {
   const { context, response } = await phase1ScanContext(_req);
   if (!context) return response!;
+  if (!hasPermission(context, 'aggregation.perform')) return NextResponse.json({ error: 'Your role cannot close aggregation sessions.' }, { status: 403 });
   const { sessionId } = await route.params;
   const admin = getSupabaseAdmin();
   const { data: session } = await admin.from('aggregation_sessions').select('*').eq('id', sessionId).eq('company_id', context.companyId).maybeSingle();
@@ -15,6 +16,7 @@ export async function POST(_req: Request, route: { params: Promise<{ sessionId: 
   if (session.status === 'reconciled') return NextResponse.json({ item: session, duplicate: true });
   if (session.status !== 'open') return NextResponse.json({ error: 'Aggregation session is closed' }, { status: 409 });
   if (!await canUsePlant(context, session.plant_id)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
+  if (session.production_line_id && !await canUseLine(context, session.plant_id, session.production_line_id)) return NextResponse.json({ error: 'Production line access denied' }, { status: 403 });
   const { data: events, error: eventError } = await admin.from('aggregation_scan_events').select('code,scan_status').eq('company_id', context.companyId).eq('session_id', sessionId).eq('scan_status', 'accepted').order('scanned_at');
   if (eventError) return NextResponse.json({ error: 'Unable to reconcile scan history' }, { status: 500 });
   const children = (events || []).map((event: any) => event.code);

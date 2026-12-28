@@ -1,30 +1,17 @@
 import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
-import { supabaseServer } from "@/lib/supabase/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { resolveCompanyForUser } from "@/lib/company/resolve";
+import { phase1Context, hasPermission, canUsePlant } from '@/lib/phase1/auth';
 
 export async function GET() {
-  const supabase = await supabaseServer();
+  const { context, response } = await phase1Context();
+  if (!context) return response!;
+  if (!hasPermission(context, 'seats.manage')) return NextResponse.json({ error: 'Your role cannot view seat assignments.' }, { status: 403 });
   const admin = getSupabaseAdmin();
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
-
-  if (authError || !user) {
-    return apiJson({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const resolved = await resolveCompanyForUser(admin, user.id, "id");
-  if (!resolved || !resolved.isOwner) {
-    return apiJson({ error: "Forbidden" }, { status: 403 });
-  }
-
   const { data, error } = await admin
     .from("plants")
     .select("id, name, status")
-    .eq("company_id", resolved.companyId)
+    .eq("company_id", context.companyId)
     .eq("status", "active")
     .order("name", { ascending: true });
 
@@ -32,6 +19,8 @@ export async function GET() {
     return apiJson({ error: error.message }, { status: 500 });
   }
 
-  return apiJson({ success: true, plants: data || [] });
+  const plants = [];
+  for (const plant of data || []) if (await canUsePlant(context, plant.id)) plants.push(plant);
+  return apiJson({ success: true, plants });
 }
 
