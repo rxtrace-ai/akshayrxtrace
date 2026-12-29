@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
   events: [] as string[],
   rpcCalls: [] as any[],
   queries: [] as Array<{ table: string; columns: string; filters: Record<string, any> }>,
+  queryErrors: {} as Record<string, any>,
 }));
 
 vi.mock('@/lib/phase1/auth', () => ({
@@ -37,7 +38,7 @@ vi.mock('@/lib/supabase/admin', () => ({
         if (value && typeof value === 'object' && 'is' in value) return row[key] === value.is;
         return row[key] === value;
       }));
-      const result = () => ({ data: rows(), error: null });
+      const result = () => ({ data: rows(), error: state.queryErrors[table] || null });
       const query: any = {
         select: (columns: string) => { queryRecord.columns = columns; return query; },
         eq: (key: string, value: any) => { filters[key] = value; return query; },
@@ -46,7 +47,7 @@ vi.mock('@/lib/supabase/admin', () => ({
         order: () => query,
         limit: () => query,
         range: async () => result(),
-        maybeSingle: async () => ({ data: rows()[0] || null, error: null }),
+        maybeSingle: async () => ({ data: rows()[0] || null, error: state.queryErrors[table] || null }),
         then: (resolve: (value: any) => unknown, reject: (reason: unknown) => unknown) => Promise.resolve(result()).then(resolve, reject),
       };
       return query;
@@ -73,6 +74,7 @@ describe('GET /api/kenya-trusttags/exchange', () => {
     state.events = [];
     state.rpcCalls = [];
     state.queries = [];
+    state.queryErrors = {};
   });
 
   it('bootstraps an unconfigured authenticated company before reading profiles and returns Company Admin access', async () => {
@@ -122,6 +124,22 @@ describe('GET /api/kenya-trusttags/exchange', () => {
     expect(log).toHaveBeenCalledWith('kenya_exchange_get_failed', expect.stringContaining('KENYA_EXCHANGE_LOAD_FAILED'));
     expect(log.mock.calls[0][1]).toContain('PGRST202');
     expect(log.mock.calls[0][1]).not.toContain('sensitive database details');
+    log.mockRestore();
+  });
+
+  it('logs the failing exchange-options operation for an undefined column without exposing database details', async () => {
+    state.queryErrors.skus = { code: '42703', message: 'column private_schema_detail does not exist' };
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { GET } = await import('./route');
+    const response = await GET(request());
+    const body = await response.json();
+
+    expect(response.status).toBe(500);
+    expect(body).toMatchObject({ success: false, error_code: 'KENYA_EXCHANGE_LOAD_FAILED' });
+    expect(JSON.stringify(body)).not.toContain('private_schema_detail');
+    expect(log.mock.calls[0][1]).toContain('42703');
+    expect(log.mock.calls[0][1]).toContain('exchange_options.skus');
+    expect(log.mock.calls[0][1]).not.toContain('private_schema_detail');
     log.mockRestore();
   });
 });

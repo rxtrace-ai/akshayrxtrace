@@ -24,6 +24,10 @@ function databaseErrorCode(error: unknown): string | null {
   const code = (error as { databaseErrorCode?: unknown } | null)?.databaseErrorCode;
   return typeof code === 'string' && /^[A-Z0-9_]{2,32}$/.test(code) ? code : null;
 }
+function databaseOperation(error: unknown): string | null {
+  const operation = (error as { databaseOperation?: unknown } | null)?.databaseOperation;
+  return typeof operation === 'string' && /^[a-z0-9_.-]{1,96}$/.test(operation) ? operation : null;
+}
 function errorCsv(errors: Array<{ row: number; field: string; code: string; message: string }>) {
   return ['row,field,code,message', ...errors.map((item) => [item.row,item.field,item.code,item.message].map(csvEscape).join(','))].join('\r\n');
 }
@@ -109,6 +113,7 @@ export async function GET(req: Request) {
       request_id: requestId,
       error_code: 'KENYA_EXCHANGE_LOAD_FAILED',
       database_error_code: databaseErrorCode(error),
+      database_operation: databaseOperation(error),
       stage: failureStage,
       company_id: context.companyId,
       error_type: error instanceof Error ? error.name : 'UnknownError',

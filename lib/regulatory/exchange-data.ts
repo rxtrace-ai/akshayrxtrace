@@ -3,20 +3,21 @@ import type { KenyaUnitRow } from '@/lib/regulatory/adapters';
 
 export type ExchangeSelection = { skuId: string; batch: string; shipmentId?: string | null };
 
-function queryFailure(message: string, error: unknown): Error {
+function queryFailure(message: string, error: unknown, databaseOperation: string): Error {
   const failure = new Error(message);
   const code = (error as { code?: unknown } | null)?.code;
+  Object.assign(failure, { databaseOperation });
   if (typeof code === 'string' && /^[A-Z0-9_]{2,32}$/.test(code)) {
     Object.assign(failure, { databaseErrorCode: code });
   }
   return failure;
 }
 
-async function allRows(makeQuery: (from: number, to: number) => any, maxRows = 100000): Promise<any[]> {
+async function allRows(makeQuery: (from: number, to: number) => any, maxRows = 100000, databaseOperation = 'exchange_data.all_rows'): Promise<any[]> {
   const result: any[] = [];
   for (let start = 0; start < maxRows; start += 1000) {
     const { data, error } = await makeQuery(start, Math.min(start + 999, maxRows - 1));
-    if (error) throw queryFailure('Could not load exchange records for this company.', error);
+    if (error) throw queryFailure('Could not load exchange records for this company.', error, databaseOperation);
     result.push(...(data || []));
     if (!data || data.length < 1000) return result;
   }
@@ -27,7 +28,7 @@ async function byIds(admin: SupabaseClient, table: string, columns: string, comp
   const result: any[] = [];
   for (let start = 0; start < ids.length; start += 500) {
     const { data, error } = await admin.from(table).select(columns).eq('company_id', companyId).in('id', ids.slice(start, start + 500));
-    if (error) throw queryFailure('Could not load packaging hierarchy for this company.', error);
+    if (error) throw queryFailure('Could not load packaging hierarchy for this company.', error, `exchange_data.${table}`);
     result.push(...(data || []));
   }
   return result;
@@ -37,7 +38,7 @@ async function byForeignIds(admin: SupabaseClient, table: string, columns: strin
   const result: any[] = [];
   for (let start = 0; start < ids.length; start += 500) {
     const { data, error } = await admin.from(table).select(columns).eq('company_id', companyId).in(field, ids.slice(start, start + 500));
-    if (error) throw queryFailure('Could not load packaging hierarchy for this company.', error);
+    if (error) throw queryFailure('Could not load packaging hierarchy for this company.', error, `exchange_data.${table}`);
     result.push(...(data || []));
   }
   return result;
@@ -45,17 +46,17 @@ async function byForeignIds(admin: SupabaseClient, table: string, columns: strin
 
 export async function listExchangeOptions(admin: SupabaseClient, companyId: string) {
   const [skus, labels, shipments, profiles, mappings, adapterProfiles] = await Promise.all([
-    allRows((from, to) => admin.from('skus').select('id,sku_code,sku_name,gtin').eq('company_id', companyId).is('deleted_at', null).order('sku_name').range(from, to), 20000),
-    allRows((from, to) => admin.from('labels_units').select('sku_id,gtin,batch,mfd,expiry,generation_batch_id').eq('company_id', companyId).order('created_at', { ascending: false }).range(from, to)),
+    allRows((from, to) => admin.from('skus').select('id,sku_code,sku_name,gtin').eq('company_id', companyId).is('deleted_at', null).order('sku_name').range(from, to), 20000, 'exchange_options.skus'),
+    allRows((from, to) => admin.from('labels_units').select('sku_id,gtin,batch,mfd,expiry').eq('company_id', companyId).order('created_at', { ascending: false }).range(from, to), 100000, 'exchange_options.labels_units'),
     admin.from('shipments').select('id,shipment_number,status,country_code,plant_id,production_line_id,created_at').eq('company_id', companyId).order('created_at', { ascending: false }).limit(200),
     admin.from('company_compliance_profiles').select('enabled,config,profile_key').eq('company_id', companyId).eq('country_code', 'KE').order('updated_at', { ascending: false }).limit(1).maybeSingle(),
     admin.from('regulatory_file_profiles').select('column_mapping,profile_version').eq('company_id', companyId).eq('country_code', 'KE').eq('provider_key', 'trusttags-file').order('created_at', { ascending: false }).limit(1).maybeSingle(),
     admin.from('regulatory_adapter_profiles').select('id,profile_key,adapter_version,enabled,configuration,updated_at').eq('company_id', companyId).eq('country_code', 'KE').order('created_at', { ascending: false }).limit(1).maybeSingle(),
   ]);
-  if (shipments.error) throw queryFailure('Could not load shipment options.', shipments.error);
-  if (profiles.error) throw queryFailure('Could not load Kenya regulatory profiles.', profiles.error);
-  if (mappings.error) throw queryFailure('Could not load Kenya regulatory profiles.', mappings.error);
-  if (adapterProfiles.error) throw queryFailure('Could not load Kenya regulatory profiles.', adapterProfiles.error);
+  if (shipments.error) throw queryFailure('Could not load shipment options.', shipments.error, 'exchange_options.shipments');
+  if (profiles.error) throw queryFailure('Could not load Kenya regulatory profiles.', profiles.error, 'exchange_options.company_compliance_profiles');
+  if (mappings.error) throw queryFailure('Could not load Kenya regulatory profiles.', mappings.error, 'exchange_options.regulatory_file_profiles');
+  if (adapterProfiles.error) throw queryFailure('Could not load Kenya regulatory profiles.', adapterProfiles.error, 'exchange_options.regulatory_adapter_profiles');
   const skuById = new Map(skus.map((sku: any) => [String(sku.id), sku]));
   const batches = new Map<string, any>();
   for (const label of labels) {
