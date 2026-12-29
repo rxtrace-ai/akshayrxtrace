@@ -17,7 +17,7 @@ export async function GET() {
     ctx.supabase
       .from("handsets")
       .select(
-        "id, company_id, status, high_scan_enabled, device_id, platform, app_version, device_name, activated_by, activated_at, disabled_by, disabled_at"
+        "id, company_id, status, high_scan_enabled, device_id, platform, app_version, device_name, activated_by, activated_at, disabled_by, disabled_at, plant_id, production_line_id"
       )
       .eq("company_id", ctx.companyId)
       .order("activated_at", { ascending: false }),
@@ -30,10 +30,10 @@ export async function GET() {
   ]);
 
   if (handsetsResult.error) {
-    return apiJson({ success: false, error: handsetsResult.error.message }, { status: 500 });
+    return apiJson({ success: false, error: 'Unable to load handsets right now.' }, { status: 500 });
   }
   if (tokensResult.error) {
-    return apiJson({ success: false, error: tokensResult.error.message }, { status: 500 });
+    return apiJson({ success: false, error: 'Unable to load handset invitations right now.' }, { status: 500 });
   }
 
   const handsets = (handsetsResult.data || []).map((row: any) => ({

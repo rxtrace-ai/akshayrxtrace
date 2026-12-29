@@ -2,44 +2,24 @@ import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
 import { writeAuditLog } from "@/lib/audit";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { supabaseServer } from "@/lib/supabase/server";
+import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'company.manage')) return permissionError('FORBIDDEN', 'Only a Company Admin can export company-wide scan usage.', 403, req);
   const supabase = getSupabaseAdmin();
   const { searchParams } = new URL(req.url);
 
   const from = searchParams.get("from"); // YYYY-MM-DD
   const to = searchParams.get("to");     // YYYY-MM-DD
 
-  const {
-    data: { user },
-    error: authError,
-  } = await (await supabaseServer()).auth.getUser();
+  const companyId = context.companyId;
 
-  if (!user || authError) {
-    return apiJson({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  const { data: company, error: companyError } = await supabase
-    .from("companies")
-    .select("id")
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  if (companyError) {
-    return apiJson({ error: companyError.message }, { status: 500 });
-  }
-
-  if (!company?.id) {
-    return apiJson({ error: "Company not found" }, { status: 404 });
-  }
-
-  const companyId = company.id as string;
-
-  const actor = req.headers.get("x-actor") || user.email || user.id;
+  const actor = context.userId;
   const auditBase = {
     companyId,
     actor,
@@ -82,7 +62,7 @@ export async function GET(req: Request) {
       // do not fail report generation because auditing failed
     }
     return apiJson(
-      { error: error.message },
+      { error: 'Unable to create the usage report right now.' },
       { status: 500 }
     );
   }

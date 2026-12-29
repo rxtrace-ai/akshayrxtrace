@@ -1,8 +1,8 @@
 import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
-import { supabaseServer } from "@/lib/supabase/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { validateUnitSkuMasterInput } from "@/lib/unitSkuMaster";
+import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,24 +19,10 @@ function normalizeText(value: unknown) {
 }
 
 async function requireCompanyId() {
-  const { data: { user } } = await (await supabaseServer()).auth.getUser();
-  if (!user) {
-    return { error: apiJson({ error: "Unauthorized" }, { status: 401 }) };
-  }
-
-  const supabaseAdmin = getSupabaseAdmin();
-
-  const { data: company, error } = await supabaseAdmin
-    .from("companies")
-    .select("id")
-    .eq("user_id", user.id)
-    .single();
-
-  if (error || !company?.id) {
-    return { error: apiJson({ error: "Company profile not found" }, { status: 400 }) };
-  }
-
-  return { companyId: company.id };
+  const { context, response } = await phase1Context();
+  if (!context) return { error: response! };
+  if (!hasPermission(context, 'sku.manage')) return { error: permissionError('FORBIDDEN', 'Only a Company Admin can import product records.', 403) };
+  return { companyId: context.companyId };
 }
 
 function applyNullableMatch<T extends { eq: Function; is: Function }>(
@@ -137,7 +123,7 @@ export async function POST(req: Request) {
 
       if (existing.error) {
         results.invalid++;
-        results.errors.push({ row: rowNum, error: existing.error.message });
+        results.errors.push({ row: rowNum, error: 'Unable to verify this product row.' });
         continue;
       }
 
@@ -164,7 +150,7 @@ export async function POST(req: Request) {
         .select("id");
 
       if (error) {
-        return apiJson({ error: error.message, results }, { status: 400 });
+        return apiJson({ error: 'Unable to import product rows right now.', results }, { status: 500 });
       }
 
       results.inserted = (data ?? []).length;
@@ -196,7 +182,7 @@ export async function POST(req: Request) {
     .select("id");
 
   if (error) {
-    return apiJson({ error: error.message }, { status: 400 });
+    return apiJson({ error: 'Unable to load product import history right now.' }, { status: 500 });
   }
 
   const imported = (data ?? []).length;

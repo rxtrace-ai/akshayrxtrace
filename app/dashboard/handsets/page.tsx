@@ -15,8 +15,12 @@ type Handset = {
   device_name: string | null;
   activated_at: string | null;
   disabled_at: string | null;
+  plant_id?: string | null;
+  production_line_id?: string | null;
   is_active: boolean;
 };
+type PlantOption = { id: string; name: string };
+type LineOption = { id: string; plant_id: string; name: string; is_active?: boolean };
 
 type TokenRow = {
   id: string;
@@ -37,6 +41,7 @@ type LogRow = {
 
 export default function HandsetsPage() {
   const [loading, setLoading] = useState(true);
+  const [canManage, setCanManage] = useState<boolean | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [plainToken, setPlainToken] = useState("");
@@ -47,18 +52,27 @@ export default function HandsetsPage() {
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   const [handsets, setHandsets] = useState<Handset[]>([]);
   const [logs, setLogs] = useState<LogRow[]>([]);
+  const [plants, setPlants] = useState<PlantOption[]>([]);
+  const [lines, setLines] = useState<LineOption[]>([]);
+  const [scopes, setScopes] = useState<Record<string, { plant_id: string; production_line_id: string }>>({});
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const [listRes, logsRes] = await Promise.all([
+      const permissionsRes = await fetch('/api/user/permissions/context', { cache: 'no-store' });
+      const permissionsJson = await permissionsRes.json().catch(() => ({}));
+      if (!permissionsRes.ok) throw new Error(String(permissionsJson.error?.message || 'Unable to verify handset access.'));
+      const allowed = permissionsJson.role === 'company_admin';
+      setCanManage(allowed);
+      if (!allowed) { setError('Only a Company Admin can manage handsets.'); return; }
+      const [listRes, logsRes, plantsRes] = await Promise.all([
         fetch("/api/handset/list", { cache: "no-store" }),
-        fetch("/api/handset/logs?limit=100", { cache: "no-store" }),
+        fetch("/api/user/scan-logs?limit=100", { cache: "no-store" }),
+        fetch('/api/print/plants', { cache: 'no-store' }),
       ]);
 
-      const listJson = await listRes.json().catch(() => ({}));
-      const logsJson = await logsRes.json().catch(() => ({}));
+      const [listJson, logsJson, plantsJson] = await Promise.all([listRes.json().catch(() => ({})), logsRes.json().catch(() => ({})), plantsRes.json().catch(() => ({}))]);
 
       if (!listRes.ok) {
         throw new Error(String(listJson.error || "Failed to load handsets"));
@@ -69,7 +83,12 @@ export default function HandsetsPage() {
 
       setHandsets(Array.isArray(listJson.handsets) ? listJson.handsets : []);
       setTokens(Array.isArray(listJson.tokens) ? listJson.tokens : []);
-      setLogs(Array.isArray(logsJson.logs) ? logsJson.logs : []);
+      setLogs(Array.isArray(logsJson.items) ? logsJson.items.map((item: any) => ({ id: item.id, event_type: item.status || 'scan', created_at: item.scanned_at || '', metadata: item.metadata || {}, handset_id: item.handset_id || null })) : []);
+      const plantOptions = Array.isArray(plantsJson.items) ? plantsJson.items : [];
+      setPlants(plantOptions);
+      const lineResponses = await Promise.all(plantOptions.map((plant: PlantOption) => fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plant.id)}`, { cache: 'no-store' }).then((response) => response.json())));
+      setLines(lineResponses.flatMap((payload: any) => payload.items || []));
+      setScopes(Object.fromEntries((listJson.handsets || []).map((handset: Handset) => [handset.id, { plant_id: handset.plant_id || '', production_line_id: handset.production_line_id || '' }])));
     } catch (err: any) {
       setError(String(err?.message || "Failed to load handsets"));
     } finally {
@@ -80,6 +99,8 @@ export default function HandsetsPage() {
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  if (canManage === false) return <div className="max-w-6xl rounded-lg border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">Only a Company Admin can manage handsets.</div>;
 
   const activeHandsetCount = useMemo(() => handsets.filter((h) => h.is_active).length, [handsets]);
   const tokenShareMessage = useMemo(() => {
@@ -135,6 +156,16 @@ export default function HandsetsPage() {
       return;
     }
     setSuccess("Handset disabled");
+    await refresh();
+  }
+
+  async function saveHandsetScope(handsetId: string) {
+    const scope = scopes[handsetId] || { plant_id: '', production_line_id: '' };
+    if (Boolean(scope.plant_id) !== Boolean(scope.production_line_id)) { setError('Choose both a plant and production line.'); return; }
+    const res = await fetch(`/api/handset/${handsetId}/scope`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(scope) });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) { setError(String(payload.error?.message || payload.error || 'Unable to save handset assignment.')); return; }
+    setSuccess('Handset assigned to its production line.');
     await refresh();
   }
 
@@ -267,6 +298,11 @@ export default function HandsetsPage() {
                 <div className="font-medium">{h.device_name || h.device_id || h.id}</div>
                 <div className="text-gray-600">Status: {h.status}</div>
                 <div className="text-gray-500">Activated: {h.activated_at ? new Date(h.activated_at).toLocaleString() : "-"}</div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select aria-label={`Plant for ${h.device_name || h.id}`} className="rounded border px-2 py-1" value={scopes[h.id]?.plant_id || ''} onChange={(event) => setScopes((old) => ({ ...old, [h.id]: { plant_id: event.target.value, production_line_id: '' } }))}><option value="">Select plant</option>{plants.map((plant) => <option key={plant.id} value={plant.id}>{plant.name}</option>)}</select>
+                <select aria-label={`Production line for ${h.device_name || h.id}`} className="rounded border px-2 py-1" value={scopes[h.id]?.production_line_id || ''} disabled={!scopes[h.id]?.plant_id} onChange={(event) => setScopes((old) => ({ ...old, [h.id]: { ...old[h.id], production_line_id: event.target.value } }))}><option value="">Select line</option>{lines.filter((line) => line.plant_id === scopes[h.id]?.plant_id && line.is_active).map((line) => <option key={line.id} value={line.id}>{line.name}</option>)}</select>
+                <Button size="sm" variant="outline" onClick={() => void saveHandsetScope(h.id)}>Save assignment</Button>
               </div>
               {h.is_active ? <Button variant="outline" onClick={() => handleDisableHandset(h.id)}>Disable</Button> : null}
             </div>

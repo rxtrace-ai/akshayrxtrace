@@ -21,6 +21,8 @@ type PlantRow = {
   status: "active" | "deactivated";
   activated_at: string | null;
   created_at: string;
+  production_line_count?: number;
+  assigned_user_count?: number;
 };
 
 type PlantSummary = {
@@ -157,8 +159,7 @@ export default function DashboardPlantsPage() {
       }
       const plantRows = Array.isArray(payload.plants) ? payload.plants : [];
       setPlants(plantRows);
-      const activePlantRows = plantRows.filter((plant: PlantRow) => plant.status === 'active');
-      const lineResults = await Promise.all(activePlantRows.map(async (plant: PlantRow) => {
+      const lineResults = await Promise.all(plantRows.map(async (plant: PlantRow) => {
         const response = await fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plant.id)}`, { cache: 'no-store' });
         const linePayload = await readPayload(response);
         if (!response.ok) {
@@ -233,6 +234,20 @@ export default function DashboardPlantsPage() {
       setSaving(false);
     }
   };
+
+  async function changePlantStatus(plant: PlantRow) {
+    const activating = plant.status !== 'active';
+    if (!window.confirm(`${activating ? 'Activate' : 'Deactivate'} ${plant.name}?`)) return;
+    setSaving(true); setError(''); setMessage('');
+    try {
+      const response = await fetch(`/api/user/plants/${encodeURIComponent(plant.id)}/${activating ? 'activate' : 'deactivate'}`, { method: 'POST' });
+      const payload = await readPayload(response);
+      if (!response.ok) throw new Error(getApiErrorMessage(payload, `Unable to ${activating ? 'activate' : 'deactivate'} plant`));
+      setMessage(`${plant.name} ${activating ? 'activated' : 'deactivated'}.`);
+      await fetchPlants();
+    } catch (err: any) { setError(typeof err?.message === 'string' ? err.message : 'Unable to update plant status.'); }
+    finally { setSaving(false); }
+  }
 
   return (
     <div className="space-y-6">
@@ -309,14 +324,15 @@ export default function DashboardPlantsPage() {
                 <tbody>
                   {plants.map((plant) => (
                     <tr key={plant.id} className="border-t border-gray-100">
-                      <td className="px-2 py-2">{plant.name}<div className="text-xs text-gray-500">{plant.plant_code || 'No code'} · {plant.timezone || 'Timezone not set'}</div><Badge className={plant.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-700'}>{plant.status}</Badge></td>
-                      <td className="px-2 py-2 align-top">{plant.status === 'active' ? <div className="space-y-1"><span className="text-xs text-gray-600">{(linesByPlant[plant.id] || []).length} line(s)</span><Button size="sm" variant="outline" onClick={() => openLineForm(plant)}>Add Production Line</Button></div> : <span className="text-xs text-gray-500">Activate plant to manage lines</span>}</td>
+                      <td className="px-2 py-2">{plant.name}<div className="text-xs text-gray-500">{plant.plant_code || 'No code'} · {plant.timezone || 'Timezone not set'}</div><Badge className={plant.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-700'}>{plant.status}</Badge><div className="text-xs text-gray-500">{plant.assigned_user_count || 0} assigned users</div></td>
+                      <td className="px-2 py-2 align-top"><div className="space-y-1"><span className="text-xs text-gray-600">{plant.production_line_count ?? (linesByPlant[plant.id] || []).length} line(s)</span>{plant.status === 'active' && <div><Button size="sm" variant="outline" onClick={() => openLineForm(plant)}>Add Production Line</Button></div>}</div></td>
                       <td className="px-2 py-2">
                         {plant.street_address}, {plant.city_state}
                       </td>
                       <td className="px-2 py-2">{plant.location_description || "-"}</td>
                       <td className="px-2 py-2">
                         <Button size="sm" variant="outline" onClick={() => { setEditingPlantId(plant.id); setForm({ name: plant.name, street_address: plant.street_address || '', city_state: plant.city_state || '', location_description: plant.location_description || '', plant_code: plant.plant_code || '', timezone: plant.timezone || '', contact_email: plant.contact_email || '' }); setModalOpen(true); }}>Edit plant</Button>
+                        <div className="mt-1"><Button size="sm" variant="outline" disabled={saving || (plant.status !== 'active' && Boolean(summary.blocked))} onClick={() => void changePlantStatus(plant)}>{plant.status === 'active' ? 'Deactivate' : 'Activate'}</Button></div>
                       </td>
                       <td className="px-2 py-2">
                         {plant.activated_at
@@ -332,10 +348,10 @@ export default function DashboardPlantsPage() {
         </CardContent>
       </Card>
 
-      {plants.filter((plant) => plant.status === 'active').map((plant) => {
+      {plants.map((plant) => {
         const plantLines = linesByPlant[plant.id] || [];
         return <Card key={`lines-${plant.id}`}>
-          <CardHeader className="flex flex-row items-center justify-between gap-3"><CardTitle>Production Lines · {plant.name}</CardTitle><Button size="sm" onClick={() => openLineForm(plant)}>Add Production Line</Button></CardHeader>
+          <CardHeader className="flex flex-row items-center justify-between gap-3"><CardTitle>Production Lines · {plant.name}</CardTitle>{plant.status === 'active' && <Button size="sm" onClick={() => openLineForm(plant)}>Add Production Line</Button>}</CardHeader>
           <CardContent className="space-y-2">
             {plantLines.length === 0 ? <p className="text-sm text-gray-500">No production lines yet</p> : plantLines.map((line) => <div key={line.id} className="flex flex-wrap items-center justify-between gap-3 border-b py-2 last:border-0"><div><div className="font-medium">{line.name} <span className="text-sm font-normal text-gray-500">({line.line_code})</span></div><div className="text-xs text-gray-500">{line.is_active ? 'Active' : 'Inactive'} · {line.printer_count || 0} printers · {line.assigned_user_count || 0} assigned users</div>{line.description && <p className="mt-1 text-xs text-gray-500">{line.description}</p>}</div><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={saving} onClick={() => openLineForm(plant, line)}>Edit</Button><Button size="sm" variant="outline" disabled={saving} onClick={() => void setLineActive(line)}>{line.is_active ? 'Deactivate' : 'Activate'}</Button><Button size="sm" variant="outline" onClick={() => void showLineDetails(line)}>View users and printers</Button></div></div>)}
             {plantLines.length === 0 && <Button size="sm" variant="outline" onClick={() => openLineForm(plant)}>Add Production Line</Button>}

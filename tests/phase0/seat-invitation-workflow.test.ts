@@ -11,6 +11,8 @@ describe("Seat Management invitation workflow", () => {
   const route = read("app/api/admin/seats/invite/route.ts");
   const migration = read("supabase/migrations/20270109010000_seat_invitations_allow_unassigned_users.sql");
   const lifecycleMigration = read("supabase/migrations/20270110010000_seat_invitation_lifecycle.sql");
+  const deactivateMigration = read("supabase/migrations/20270111010000_seat_deactivation_inactive_status.sql");
+  const schemaFixture = read("tests/phase0/fixtures/catalog-public-tables.sql");
   const resendRoute = read("app/api/admin/seats/invitations/[id]/resend/route.ts");
 
   it("keeps Invite User available without plants or quota remaining and allows optional assignment", () => {
@@ -64,5 +66,18 @@ describe("Seat Management invitation workflow", () => {
     expect(lifecycleMigration).toContain("UPDATE public.seat_line_assignments SET status='active'");
     expect(lifecycleMigration).toContain("resend_seat_invitation_atomic");
     expect(page).toContain("payload.deliveryStatus === \"failed\"");
+  });
+
+  it("deactivates a seat with a status allowed by the deployed constraint", () => {
+    expect(schemaFixture).toContain("seats_status_check");
+    expect(schemaFixture).toContain("'pending'::text, 'active'::text, 'inactive'::text, 'revoked'::text");
+    expect(deactivateMigration).toContain("SET status = 'inactive'");
+    expect(deactivateMigration).not.toMatch(/UPDATE public\.seats\s+SET status = 'deactivated'/);
+    expect(deactivateMigration).toContain("SET status = 'revoked'");
+    expect(deactivateMigration).toContain("UPDATE public.seat_plant_assignments");
+    expect(deactivateMigration).toContain("UPDATE public.seat_line_assignments");
+    expect(deactivateMigration).toContain("'SEAT_DEACTIVATED'");
+    expect(deactivateMigration).toContain("FOR UPDATE");
+    expect(deactivateMigration).toContain("actor_seat.company_id = p_company_id");
   });
 });

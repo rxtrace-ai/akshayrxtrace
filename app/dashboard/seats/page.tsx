@@ -23,10 +23,11 @@ type SeatRow = {
   role: string | null;
   status: string | null;
   active: boolean | null;
+  last_activity?: string | null;
   invited_at: string | null;
   activated_at: string | null;
-  assigned_plants: Array<{ id: string; name: string | null; status: string | null }>;
-  assigned_lines?: Array<{ id: string; name: string | null; plant_id: string }>;
+  assigned_plants: Array<{ id: string; name: string | null; status: string | null; assignment_status?: string }>;
+  assigned_lines?: Array<{ id: string; name: string | null; plant_id: string; is_active?: boolean; assignment_status?: string }>;
   invitation: {
     id: string;
     status: string;
@@ -40,7 +41,7 @@ type PlantOption = {
   name: string;
   status: string;
 };
-type LineOption = { id: string; name: string; plant_id: string };
+type LineOption = { id: string; name: string; plant_id: string; is_active: boolean };
 
 export default function SeatsManagementPage() {
   const [summary, setSummary] = useState<SeatSummary>({
@@ -50,12 +51,15 @@ export default function SeatsManagementPage() {
     remaining: 0,
   });
   const [rows, setRows] = useState<SeatRow[]>([]);
+  const [actorRole, setActorRole] = useState('');
+  const [actorUserId, setActorUserId] = useState('');
   const [plants, setPlants] = useState<PlantOption[]>([]);
   const [lines, setLines] = useState<LineOption[]>([]);
   const [editingSeatId, setEditingSeatId] = useState('');
   const [editingPlantSeatId, setEditingPlantSeatId] = useState('');
   const [selectedPlantIds, setSelectedPlantIds] = useState<string[]>([]);
   const [selectedLineIds, setSelectedLineIds] = useState<string[]>([]);
+  const [selectedLinePlantId, setSelectedLinePlantId] = useState('');
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,6 +99,8 @@ export default function SeatsManagementPage() {
       }
 
       setSummary(seatsPayload.summary || { allocated: 0, active: 0, pending: 0, remaining: 0 });
+      setActorRole(String(seatsPayload.current_role || ''));
+      setActorUserId(String(seatsPayload.actor_user_id || ''));
       setRows(seatsPayload.seats || []);
       setPlants(plantsPayload.plants || []);
       const lineResponses = await Promise.all((plantsPayload.plants || []).map((plant: PlantOption) => fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plant.id)}`, { cache: 'no-store' }).then((response) => response.json())));
@@ -107,6 +113,7 @@ export default function SeatsManagementPage() {
   }
 
   async function saveSeatLines(seatId: string) {
+    if (!window.confirm('Save these production-line assignments?')) return;
     setSaving(true); setError(null); setSuccess(null);
     try {
       const response = await fetch(`/api/user/seats/${seatId}/lines`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ line_ids: selectedLineIds }) });
@@ -118,6 +125,7 @@ export default function SeatsManagementPage() {
   }
 
   async function saveSeatPlants(seatId: string) {
+    if (!window.confirm('Save these plant assignments?')) return;
     setSaving(true); setError(null); setSuccess(null);
     try {
       const response = await fetch(`/api/user/seats/${seatId}/plants`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ plant_ids: selectedPlantIds }) });
@@ -216,6 +224,23 @@ export default function SeatsManagementPage() {
     }
   }
 
+  async function handleReactivateSeat(seat: SeatRow) {
+    if (!seat.email) { setError('This seat has no email address. Send a new invitation to reactivate access.'); return; }
+    setSaving(true); setError(null); setSuccess(null); setInviteUrl(null);
+    try {
+      const response = await fetch('/api/admin/seats/invite', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        email: seat.email, full_name: seat.full_name || '', role: seat.role || 'operator',
+        plant_ids: seat.assigned_plants.map((plant) => plant.id), line_ids: (seat.assigned_lines || []).map((line) => line.id),
+      }) });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(readableApiError(payload, 'Unable to reactivate this seat.'));
+      setInviteUrl(payload.invitationLink || null);
+      setSuccess(payload.deliveryStatus === 'sent' ? 'A new invitation was sent. The user can accept it to reactivate access.' : 'A new invitation is ready. Copy the link and share it with the user.');
+      await fetchData();
+    } catch (err: any) { setError(readableApiError(err, 'Unable to reactivate this seat.')); }
+    finally { setSaving(false); }
+  }
+
   function togglePlantSelection(plantId: string) {
     setForm((prev) => {
       if (prev.plant_ids.includes(plantId)) {
@@ -312,46 +337,55 @@ export default function SeatsManagementPage() {
                     <th className="px-2 py-2">Plants</th>
                     <th className="px-2 py-2">Production lines</th>
                     <th className="px-2 py-2">Invite</th>
+                    <th className="px-2 py-2">Last activity</th>
                     <th className="px-2 py-2">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((seat) => (
+                  {rows.map((seat) => {
+                    const targetAllowed = actorRole === 'company_admin' || (actorRole === 'plant_manager' && ['operator','line_supervisor'].includes(String(seat.role)));
+                    const canAssign = targetAllowed && seat.user_id !== actorUserId && !['inactive','revoked','deactivated'].includes(String(seat.status));
+                    const canReactivate = targetAllowed && ['inactive','revoked','deactivated'].includes(String(seat.status));
+                    return (
                     <tr key={seat.id} className="border-t border-gray-100">
                       <td className="px-2 py-2">{seat.full_name || "-"}</td>
                       <td className="px-2 py-2">{seat.email || "-"}</td>
-                      <td className="px-2 py-2"><select aria-label={`Role for ${seat.email || seat.id}`} className="rounded border px-2 py-1" value={seat.role || 'operator'} disabled={saving || seat.status === 'deactivated'} onChange={(event) => void updateSeatRole(seat.id, event.target.value)}><option value="company_admin">Company Admin</option><option value="plant_manager">Plant Manager</option><option value="line_supervisor">Line Supervisor</option><option value="operator">Operator</option><option value="auditor">Auditor / Viewer</option></select><div className="text-xs text-gray-500">{seat.status || '-'}</div></td>
+                      <td className="px-2 py-2">{actorRole === 'company_admin' ? <select aria-label={`Role for ${seat.email || seat.id}`} className="rounded border px-2 py-1" value={seat.role === 'admin' ? 'company_admin' : seat.role || 'operator'} disabled={saving || seat.user_id === actorUserId || ['inactive','revoked','deactivated'].includes(String(seat.status))} onChange={(event) => void updateSeatRole(seat.id, event.target.value)}><option value="company_admin">Company Admin</option><option value="plant_manager">Plant Manager</option><option value="line_supervisor">Line Supervisor</option><option value="operator">Operator</option><option value="auditor">Auditor</option><option value="viewer">Viewer</option></select> : actorRole === 'plant_manager' && ['operator','line_supervisor'].includes(String(seat.role)) ? <select aria-label={`Role for ${seat.email || seat.id}`} className="rounded border px-2 py-1" value={seat.role || 'operator'} disabled={saving || seat.user_id === actorUserId || ['inactive','revoked','deactivated'].includes(String(seat.status))} onChange={(event) => void updateSeatRole(seat.id, event.target.value)}><option value="operator">Operator</option><option value="line_supervisor">Line Supervisor</option></select> : <span>{seat.role === 'admin' ? 'Company Admin' : seat.role || '-'}</span>}</td>
+                      <td className="px-2 py-2">{seat.status || '-'}</td>
                       <td className="px-2 py-2">
                         {seat.assigned_plants?.length
                           ? seat.assigned_plants.map((plant) => plant.name || plant.id).join(", ")
                           : "-"}
-                        <div><Button size="sm" variant="outline" onClick={() => { setEditingPlantSeatId(editingPlantSeatId === seat.id ? '' : seat.id); setSelectedPlantIds(seat.assigned_plants.map((plant) => plant.id)); }}>Assign plants</Button></div>
+                        {canAssign && <div><Button size="sm" variant="outline" onClick={() => { setEditingPlantSeatId(editingPlantSeatId === seat.id ? '' : seat.id); setSelectedPlantIds(seat.assigned_plants.filter((plant) => ['active','pending'].includes(String(plant.assignment_status)) && plant.status === 'active').map((plant) => plant.id)); }}>Assign plants</Button></div>}
                         {editingPlantSeatId === seat.id && <div className="mt-2 min-w-48 space-y-1 rounded border p-2">{plants.map((plant) => <label key={plant.id} className="flex gap-2 text-xs"><input type="checkbox" checked={selectedPlantIds.includes(plant.id)} onChange={() => setSelectedPlantIds((old) => old.includes(plant.id) ? old.filter((id) => id !== plant.id) : [...old, plant.id])} />{plant.name}</label>)}<Button size="sm" disabled={saving} onClick={() => void saveSeatPlants(seat.id)}>Save plants</Button></div>}
                       </td>
                       <td className="px-2 py-2">
                         <div>{seat.assigned_lines?.length ? seat.assigned_lines.map((line) => `${line.name || line.id} (${seat.assigned_plants.find((plant) => plant.id === line.plant_id)?.name || 'assigned plant'})`).join(', ') : '-'}</div>
-                        <Button size="sm" variant="outline" onClick={() => { setEditingSeatId(editingSeatId === seat.id ? '' : seat.id); setSelectedLineIds((seat.assigned_lines || []).map((line) => line.id)); }}>Assign lines</Button>
-                        {editingSeatId === seat.id && <div className="mt-2 min-w-48 space-y-1 rounded border p-2">{lines.filter((line) => seat.assigned_plants.some((plant) => plant.id === line.plant_id)).map((line) => <label key={line.id} className="flex gap-2 text-xs"><input type="checkbox" checked={selectedLineIds.includes(line.id)} onChange={() => setSelectedLineIds((old) => old.includes(line.id) ? old.filter((id) => id !== line.id) : [...old, line.id])} />{line.name}</label>)}<Button size="sm" disabled={saving} onClick={() => void saveSeatLines(seat.id)}>Save lines</Button></div>}
+                        {canAssign && <Button size="sm" variant="outline" onClick={() => { const plantId = seat.assigned_plants.find((plant) => plant.status === 'active' && ['active','pending'].includes(String(plant.assignment_status)))?.id || ''; setEditingSeatId(editingSeatId === seat.id ? '' : seat.id); setSelectedLinePlantId(plantId); setSelectedLineIds((seat.assigned_lines || []).filter((line) => line.is_active && ['active','pending'].includes(String(line.assignment_status))).map((line) => line.id)); }}>Assign lines</Button>}
+                        {editingSeatId === seat.id && <div className="mt-2 min-w-48 space-y-1 rounded border p-2"><label className="block text-xs font-medium" htmlFor={`line-plant-${seat.id}`}>Plant</label><select id={`line-plant-${seat.id}`} className="w-full rounded border px-2 py-1 text-xs" value={selectedLinePlantId} onChange={(event) => setSelectedLinePlantId(event.target.value)}><option value="">Select plant</option>{seat.assigned_plants.filter((plant) => plant.status === 'active').map((plant) => <option key={plant.id} value={plant.id}>{plant.name || plant.id}</option>)}</select>{lines.filter((line) => line.plant_id === selectedLinePlantId).map((line) => <label key={line.id} className={`flex gap-2 text-xs ${line.is_active ? '' : 'text-gray-400'}`}><input type="checkbox" disabled={!line.is_active} checked={selectedLineIds.includes(line.id)} onChange={() => setSelectedLineIds((old) => old.includes(line.id) ? old.filter((id) => id !== line.id) : [...old, line.id])} />{line.name} · {line.is_active ? 'Active' : 'Inactive'}</label>)}<Button size="sm" disabled={saving || !selectedLinePlantId} onClick={() => void saveSeatLines(seat.id)}>Save lines</Button></div>}
                       </td>
                       <td className="px-2 py-2">
                         {seat.invitation
                           ? `${seat.invitation.status}`
                           : "-"}
-                        {seat.status === "pending" && seat.invitation?.status === "pending" && <div className="mt-1"><Button size="sm" variant="outline" disabled={saving} onClick={() => void handleResendInvitation(seat.invitation!.id)}>Resend invitation</Button></div>}
+                        {canAssign && seat.status === "pending" && seat.invitation?.status === "pending" && <div className="mt-1"><Button size="sm" variant="outline" disabled={saving} onClick={() => void handleResendInvitation(seat.invitation!.id)}>Resend invitation</Button></div>}
                       </td>
+                      <td className="px-2 py-2">{seat.last_activity ? new Date(seat.last_activity).toLocaleString() : '-'}</td>
                       <td className="px-2 py-2">
-                        {seat.status !== "deactivated" && (
+                        {canReactivate ? <Button size="sm" variant="outline" disabled={saving} onClick={() => void handleReactivateSeat(seat)}>Reactivate</Button> : canAssign ? (
                           <Button
                             variant="destructive"
-                            onClick={() => handleDeactivateSeat(seat.id)}
+                            disabled={saving || seat.role === 'company_admin' || seat.role === 'admin'}
+                            onClick={() => void handleDeactivateSeat(seat.id)}
                             className="h-8 px-2 text-xs"
                           >
                             Deactivate
                           </Button>
-                        )}
+                        ) : null}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -405,7 +439,8 @@ export default function SeatsManagementPage() {
                   <option value="plant_manager">Plant Manager</option>
                   <option value="line_supervisor">Line Supervisor</option>
                   <option value="operator">Operator</option>
-                  <option value="auditor">Auditor / Viewer</option>
+                  <option value="auditor">Auditor</option>
+                  <option value="viewer">Viewer</option>
                 </select>
               </div>
               <div className="space-y-2">

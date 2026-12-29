@@ -6,8 +6,8 @@ import { regulatoryExchangeAccess } from '@/lib/regulatory/access';
 
 export const runtime = 'nodejs';
 
-export async function GET(_req: Request, { params }: { params: Promise<{ sessionId: string }> }) {
-  const { context, response } = await phase1Context();
+export async function GET(req: Request, { params }: { params: Promise<{ sessionId: string }> }) {
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   const access = regulatoryExchangeAccess(context.seatRole, context.isOwner);
   if (!access.canDownload) return NextResponse.json({ success: false, error: 'Your role can view import history but cannot download reports.' }, { status: 403 });
@@ -19,9 +19,9 @@ export async function GET(_req: Request, { params }: { params: Promise<{ session
   const { data: source } = await admin.from('regulatory_export_manifests').select('shipment_id').eq('id', session.source_export_id).eq('company_id', context.companyId).maybeSingle();
   if (source?.shipment_id) {
     const { data: shipment } = await admin.from('shipments').select('plant_id,production_line_id').eq('id', source.shipment_id).eq('company_id', context.companyId).maybeSingle();
-    if (shipment?.plant_id && !await canUsePlant(context, shipment.plant_id)) return NextResponse.json({ success: false, error: 'You do not have access to this shipment plant.' }, { status: 403 });
+    if ((access.requiresPlant && !shipment?.plant_id) || (shipment?.plant_id && !await canUsePlant(context, shipment.plant_id))) return NextResponse.json({ success: false, error: 'You do not have access to this shipment plant.' }, { status: 403 });
     if (access.isLineSupervisor && (!shipment?.plant_id || !shipment?.production_line_id || !await canUseLine(context, shipment.plant_id, shipment.production_line_id))) return NextResponse.json({ success: false, error: 'You can download reports only for an assigned production line.' }, { status: 403 });
-  } else if (access.isLineSupervisor) return NextResponse.json({ success: false, error: 'You can download reports only for an assigned production line.' }, { status: 403 });
+  } else if (access.requiresPlant) return NextResponse.json({ success: false, error: 'This report is not tied to an assigned plant.' }, { status: 403 });
   const { data: rows, error: rowsError } = await admin.from('regulatory_import_rows').select('record_identifier,sku,batch,packaging_level,parent_sscc,outcome,rejection_code,rejection_message,imported_at').eq('company_id', context.companyId).eq('session_id', sessionId).order('row_number');
   if (rowsError) return NextResponse.json({ success: false, error: 'Could not load reconciliation report rows.' }, { status: 500 });
   const report = reconciliationCsv((rows || []).map((row: any) => ({ ...row, source_file: session.source_file_name, request_id: session.request_id })));

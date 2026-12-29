@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { phase1Context, phase1ScanContext, canUsePlant, type Phase1Context } from '@/lib/phase1/auth';
+import { phase1ScanContext, canUseLine, canAccessTraceCode, type Phase1Context } from '@/lib/phase1/auth';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { POST as recordAggregationScan } from '@/app/api/aggregation/sessions/[sessionId]/scans/route';
 import { POST as completeAggregationSession } from '@/app/api/aggregation/sessions/[sessionId]/complete/route';
@@ -39,16 +39,18 @@ async function processEvent(req: Request, event: SyncEvent, context: Phase1Conte
     const parentLevel = String(event.payload.parent_level || '');
     const parentCode = String(event.payload.parent_code || '').trim();
     const plantId = event.plant_id ? String(event.plant_id) : null;
+    const lineId = typeof event.payload.production_line_id === 'string' ? event.payload.production_line_id : null;
     const expectedBatch = String(event.payload.expected_batch || '').trim() || null;
     const expectedSkuCode = String(event.payload.expected_sku_code || '').trim() || null;
     const expectedCount = event.payload.expected_child_count;
     if (!['box', 'carton', 'pallet'].includes(parentLevel) || !parentCode || parentCode.length > 128 ||
-        (expectedCount != null && (!Number.isInteger(expectedCount) || Number(expectedCount) < 0 || Number(expectedCount) > 100000)) || (expectedSkuCode && !expectedBatch)) {
+        (expectedCount != null && (!Number.isInteger(expectedCount) || Number(expectedCount) < 0 || Number(expectedCount) > 100000)) || (expectedSkuCode && !expectedBatch) || !lineId) {
       return { status: 'conflict' as const, response: { error: 'Invalid offline parent session details.' } };
     }
-    if (!await canUsePlant(context, plantId)) {
-      return { status: 'conflict' as const, response: { error: 'Plant access denied.' } };
+    if (!await canUseLine(context, plantId, lineId)) {
+      return { status: 'conflict' as const, response: { error: 'You do not have access to this production line.' } };
     }
+    if (!await canAccessTraceCode(context, parentCode)) return { status: 'conflict' as const, response: { error: 'You do not have access to this parent code.' } };
     const table = parentLevel === 'box' ? 'boxes' : parentLevel === 'carton' ? 'cartons' : 'pallets';
     const { data: parent, error: parentError } = await admin.from(table).select('id,sku_id').eq('company_id', companyId).eq('sscc', parentCode).maybeSingle();
     if (parentError || !parent) return { status: 'conflict' as const, response: { error: 'Parent code was not found in this company.' } };
@@ -61,15 +63,17 @@ async function processEvent(req: Request, event: SyncEvent, context: Phase1Conte
       const master = masters?.[0];
       if (masterError || !master) return { status: 'conflict' as const, response: { error: 'Selected SKU and batch are no longer available in this company.' } };
     }
-    let { data: session } = await admin.from('aggregation_sessions').select('id,status').eq('company_id', companyId).eq('offline_session_id', localSessionId).maybeSingle();
+    let { data: session } = await admin.from('aggregation_sessions').select('id,status,created_by').eq('company_id', companyId).eq('offline_session_id', localSessionId).maybeSingle();
+    if (session && session.created_by !== actorId) return { status: 'conflict' as const, response: { error: 'Offline session ID belongs to another user or handset.' } };
     if (!session) {
       const { data: created, error } = await admin.from('aggregation_sessions').insert({
-        company_id: companyId, plant_id: plantId, parent_level: parentLevel, parent_code: parentCode,
+        company_id: companyId, plant_id: plantId, production_line_id: lineId, parent_level: parentLevel, parent_code: parentCode,
         expected_batch: expectedBatch, expected_sku_code: expectedSkuCode, expected_child_count: expectedCount == null ? null : Number(expectedCount),
         created_by: actorId, offline_session_id: localSessionId,
-      }).select('id,status').single();
+      }).select('id,status,created_by').single();
       if (error?.code === '23505') {
-        const replay = await admin.from('aggregation_sessions').select('id,status').eq('company_id', companyId).eq('offline_session_id', localSessionId).maybeSingle();
+        const replay = await admin.from('aggregation_sessions').select('id,status,created_by').eq('company_id', companyId).eq('offline_session_id', localSessionId).maybeSingle();
+        if (replay.data && replay.data.created_by !== actorId) return { status: 'conflict' as const, response: { error: 'Offline session ID belongs to another user or handset.' } };
         session = replay.data;
       } else if (error || !created) return { status: 'failed' as const, response: { error: 'Offline aggregation session could not be created.' } };
       else session = created;
@@ -80,7 +84,7 @@ async function processEvent(req: Request, event: SyncEvent, context: Phase1Conte
 
   if (event.type === 'aggregation_scan') {
     if (!localSessionId) return { status: 'conflict' as const, response: { error: 'Offline session ID is required.' } };
-    const { data: session, error } = await admin.from('aggregation_sessions').select('id').eq('company_id', companyId).eq('offline_session_id', localSessionId).maybeSingle();
+    const { data: session, error } = await admin.from('aggregation_sessions').select('id').eq('company_id', companyId).eq('offline_session_id', localSessionId).eq('created_by', actorId).maybeSingle();
     if (error || !session) return { status: 'conflict' as const, response: { error: 'Server aggregation session is missing. Sync its session-start event first.' } };
     const nested = await recordAggregationScan(makeSubrequest(req, new URL(`/api/aggregation/sessions/${session.id}/scans`, req.url).toString(), {
       code: String(event.payload.code || ''),
@@ -97,7 +101,7 @@ async function processEvent(req: Request, event: SyncEvent, context: Phase1Conte
 
   if (event.type === 'aggregation_session_complete') {
     if (!localSessionId) return { status: 'conflict' as const, response: { error: 'Offline session ID is required.' } };
-    const { data: session, error } = await admin.from('aggregation_sessions').select('id').eq('company_id', companyId).eq('offline_session_id', localSessionId).maybeSingle();
+    const { data: session, error } = await admin.from('aggregation_sessions').select('id').eq('company_id', companyId).eq('offline_session_id', localSessionId).eq('created_by', actorId).maybeSingle();
     if (error || !session) return { status: 'conflict' as const, response: { error: 'Server aggregation session is missing. Sync its session-start event first.' } };
     const nested = await completeAggregationSession(makeSubrequest(req, new URL(`/api/aggregation/sessions/${session.id}/complete`, req.url).toString(), {}), { params: Promise.resolve({ sessionId: session.id }) });
     const payload = await responseJson(nested);
@@ -122,7 +126,9 @@ export async function GET(req: Request) {
   if (!context) return response!;
   const ids = new URL(req.url).searchParams.getAll('event_id').filter(Boolean).slice(0, 100);
   if (!ids.length) return NextResponse.json({ success: true, items: [] });
-  const { data, error } = await getSupabaseAdmin().from('offline_sync_events').select('event_id,event_type,sync_status,server_session_id,response_payload,last_error,attempt_count,updated_at').eq('company_id', context.companyId).in('event_id', ids);
+  let query = getSupabaseAdmin().from('offline_sync_events').select('event_id,event_type,sync_status,server_session_id,response_payload,last_error,attempt_count,updated_at').eq('company_id', context.companyId).in('event_id', ids);
+  query = context.handsetId ? query.eq('handset_id', context.handsetId) : query.eq('actor_id', context.userId).is('handset_id', null);
+  const { data, error } = await query;
   if (error) return NextResponse.json({ success: false, error: 'Unable to load sync status.' }, { status: 500 });
   return NextResponse.json({ success: true, items: data || [] });
 }
@@ -144,6 +150,10 @@ export async function POST(req: Request) {
     let isNewEvent = !prior;
     if (prior?.request_hash && prior.request_hash !== eventHash) {
       outcomes.push({ event_id: event.event_id, status: 'conflict', error: 'Event ID was reused with different event details.' });
+      continue;
+    }
+    if (prior && (context.handsetId ? prior.handset_id !== context.handsetId : prior.actor_id !== context.userId || Boolean(prior.handset_id))) {
+      outcomes.push({ event_id: event.event_id, status: 'conflict', error: 'Event ID belongs to another user or handset.' });
       continue;
     }
     if (prior?.sync_status === 'synced') {

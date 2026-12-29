@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
-import { supabaseServer } from "@/lib/supabase/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
+import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,24 +18,10 @@ function normalizeText(value: unknown) {
 }
 
 async function requireCompanyId() {
-  const { data: { user } } = await (await supabaseServer()).auth.getUser();
-  if (!user) {
-    return { error: apiJson({ error: "Unauthorized" }, { status: 401 }) };
-  }
-
-  const supabaseAdmin = getSupabaseAdmin();
-
-  const { data: company, error } = await supabaseAdmin
-    .from("companies")
-    .select("id")
-    .eq("user_id", user.id)
-    .single();
-
-  if (error || !company?.id) {
-    return { error: apiJson({ error: "Company profile not found" }, { status: 400 }) };
-  }
-
-  return { companyId: company.id };
+  const { context, response } = await phase1Context();
+  if (!context) return { error: response! };
+  if (!hasPermission(context, 'sku.manage')) return { error: permissionError('FORBIDDEN', 'Only a Company Admin can manage product records.', 403) };
+  return { companyId: context.companyId };
 }
 
 export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
@@ -113,7 +99,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     .single();
 
   if (error) {
-    return apiJson({ error: error.message }, { status: 400 });
+    return apiJson({ error: 'Unable to update product details right now.' }, { status: 500 });
   }
 
   return apiJson({ sku: updated });
@@ -180,7 +166,7 @@ export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: str
     .eq("company_id", auth.companyId);
 
   if (error) {
-    return apiJson({ error: error.message }, { status: 400 });
+    return apiJson({ error: 'Unable to remove this product right now.' }, { status: 500 });
   }
 
   return apiJson({ success: true });

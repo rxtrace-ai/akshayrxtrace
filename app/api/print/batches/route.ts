@@ -1,28 +1,34 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 import { filterAcceptedUnitLabels } from '@/lib/printCenter/selection';
 import { buildPrintBatchRows } from '@/lib/printCenter/batchRows';
 
 const LEVEL_TABLE = { unit: 'labels_units', box: 'boxes', carton: 'cartons', pallet: 'pallets' } as const;
 
 export async function GET(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'print.execute') && !hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role can view information but cannot print labels.' }, { status: 403 });
   const admin = getSupabaseAdmin();
   const url = new URL(req.url);
   const offset = Math.max(0, Math.min(100000, Number(url.searchParams.get('offset')) || 0));
   const generationBatchId = url.searchParams.get('generation_batch_id');
   const limit = 50;
   let query = admin.from('code_generation_batches')
-    .select('id,generation_family,sku_code_snapshot,gtin_snapshot,product_batch_snapshot,generated_qty,created_at,status')
+    .select('id,generation_family,sku_code_snapshot,gtin_snapshot,product_batch_snapshot,generated_qty,created_at,status,plant_id,production_line_id')
     .eq('company_id', context.companyId).in('status', ['SUCCESS','PARTIAL_FAILED'])
     .order('created_at', { ascending: false }).range(offset, offset + limit);
   if (generationBatchId) query = query.eq('id', generationBatchId);
   const { data: batches, error } = await query;
   if (error) return NextResponse.json({ error: 'Unable to load generated batches' }, { status: 500 });
-  const page = (batches || []).slice(0, limit);
-  if (!page.length) return NextResponse.json({ items: [], has_more: false, next_offset: offset, scope: `${context.companyId}:${context.userId}` });
+  const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
+  const page = [];
+  for (const batch of batches || []) {
+    if (role === 'company_admin' || (batch.plant_id && batch.production_line_id && await canUseLine(context, batch.plant_id, batch.production_line_id))) page.push(batch);
+  }
+  const visiblePage = page.slice(0, limit);
+  if (!visiblePage.length) return NextResponse.json({ items: [], has_more: false, next_offset: offset, scope: `${context.companyId}:${context.userId}` });
 
   const [skuResult, masterResult, manifestResult] = await Promise.all([
     admin.from('skus').select('sku_code,sku_name').eq('company_id', context.companyId).is('deleted_at', null),
@@ -42,7 +48,7 @@ export async function GET(req: Request) {
 
   const counts = new Map<string, number>();
   for (const [level, table] of Object.entries(LEVEL_TABLE)) {
-    const familyIds = page.filter((row: any) => level === 'unit' ? row.generation_family === 'UNIT' : row.generation_family === 'SSCC').map((row: any) => row.id);
+    const familyIds = visiblePage.filter((row: any) => level === 'unit' ? row.generation_family === 'UNIT' : row.generation_family === 'SSCC').map((row: any) => row.id);
     if (!familyIds.length) continue;
     const rows: any[] = [];
     for (let from = 0; ; from += 1000) {
@@ -69,6 +75,6 @@ export async function GET(req: Request) {
     }
   }
 
-  const items = buildPrintBatchRows(page, counts, skuNames, masterByKey, manifestByBatch);
-  return NextResponse.json({ items, has_more: !generationBatchId && (batches || []).length > limit, next_offset: offset + page.length, scope: `${context.companyId}:${context.userId}` });
+  const items = buildPrintBatchRows(visiblePage, counts, skuNames, masterByKey, manifestByBatch);
+  return NextResponse.json({ items, has_more: !generationBatchId && (batches || []).length > limit, next_offset: offset + visiblePage.length, scope: `${context.companyId}:${context.userId}` });
 }

@@ -53,6 +53,7 @@ export async function resolveCompanyForUser(
     .select('company_id')
     .eq('user_id', userId)
     .eq('status', 'active')
+    .eq('active', true)
     .limit(1);
 
   const seat = seats?.[0];

@@ -1,7 +1,7 @@
 import { insertUnitBatchWithFallback } from '@/lib/erp/unitInsert';
 import { apiJson } from '@/lib/api/response';
-import { supabaseServer } from '@/lib/supabase/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 import { writeAuditLog } from '@/lib/audit';
 import { generateCanonicalGS1 } from '@/lib/gs1Canonical';
 import { enforceEntitlement, refundEntitlement } from '@/lib/entitlement/enforce';
@@ -41,29 +41,18 @@ type UnitInsertRow = {
   payload: string;
 };
 
-async function resolveAuthCompany() {
-  const supabase = await supabaseServer();
-  const {
-    data: { user },
-    error: userError,
-  } = await supabase.auth.getUser();
-
-  if (userError || !user) {
-    return { error: apiJson({ error: 'Unauthorized' }, { status: 401 }) };
-  }
-
+async function resolveAuthCompany(req: Request) {
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return { error: response! };
+  if (!hasPermission(context, 'regulatory.manage')) return { error: permissionError('FORBIDDEN', 'Only a Company Admin can import ERP production data.', 403, req) };
   const admin = getSupabaseAdmin();
-  const { data: company, error: companyError } = await admin
-    .from('companies')
-    .select('id, company_name')
-    .eq('user_id', user.id)
-    .single();
+  const { data: company, error: companyError } = await admin.from('companies').select('company_name').eq('id', context.companyId).maybeSingle();
 
-  if (companyError || !company?.id) {
-    return { error: apiJson({ error: 'Company profile not found' }, { status: 400 }) };
+  if (companyError || !company) {
+    return { error: apiJson({ error: 'Company profile not found.' }, { status: 404 }) };
   }
 
-  return { companyId: company.id, companyName: company.company_name || '', userId: user.id };
+  return { companyId: context.companyId, companyName: company.company_name || '', userId: context.userId };
 }
 
 function isUniqueViolation(error: any) {
@@ -84,7 +73,7 @@ export async function POST(req: Request) {
   };
 
   try {
-    const auth = await resolveAuthCompany();
+    const auth = await resolveAuthCompany(req);
     if ('error' in auth) return auth.error;
 
     const { companyId, userId } = auth;

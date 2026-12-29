@@ -13,14 +13,14 @@ async function scopedSession(sessionId: string, context: NonNullable<Awaited<Ret
   const { data: source } = await admin.from('regulatory_export_manifests').select('id,shipment_id').eq('id', session.source_export_id).eq('company_id', context.companyId).maybeSingle();
   if (source?.shipment_id) {
     const { data: shipment } = await admin.from('shipments').select('plant_id,production_line_id').eq('id', source.shipment_id).eq('company_id', context.companyId).maybeSingle();
-    if (shipment?.plant_id && !await canUsePlant(context, shipment.plant_id)) return { response: NextResponse.json({ success: false, error: 'You do not have access to this shipment plant.' }, { status: 403 }) };
+    if ((access.requiresPlant && !shipment?.plant_id) || (shipment?.plant_id && !await canUsePlant(context, shipment.plant_id))) return { response: NextResponse.json({ success: false, error: 'You do not have access to this shipment plant.' }, { status: 403 }) };
     if (access.isLineSupervisor && (!shipment?.plant_id || !shipment?.production_line_id || !await canUseLine(context, shipment.plant_id, shipment.production_line_id))) return { response: NextResponse.json({ success: false, error: 'You can view only imports for an assigned production line.' }, { status: 403 }) };
-  } else if (access.isLineSupervisor) return { response: NextResponse.json({ success: false, error: 'You can view only imports for an assigned production line.' }, { status: 403 }) };
+  } else if (access.requiresPlant) return { response: NextResponse.json({ success: false, error: 'This import is not tied to an assigned plant.' }, { status: 403 }) };
   return { admin, session, source };
 }
 
 export async function GET(req: Request, { params }: { params: Promise<{ sessionId: string }> }) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'export.epcis')) return NextResponse.json({ success: false, error: 'Your role cannot view exchange history.' }, { status: 403 });
   const { sessionId } = await params;
@@ -36,7 +36,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ sessionI
 }
 
 export async function POST(req: Request, { params }: { params: Promise<{ sessionId: string }> }) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!regulatoryExchangeAccess(context.seatRole, context.isOwner).canImport) return NextResponse.json({ success: false, error: 'Your role cannot commit response imports.' }, { status: 403 });
   const { sessionId } = await params;

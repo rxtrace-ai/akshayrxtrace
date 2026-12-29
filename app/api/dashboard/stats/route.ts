@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
-import { supabaseServer } from "@/lib/supabase/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { resolveCompanyForUser } from "@/lib/company/resolve";
 import { getCompanyEntitlementSnapshot } from "@/lib/entitlement/canonical";
 import { getOverviewGenerationMetrics } from "@/lib/dashboard/overviewMetrics";
 import { getUnifiedSubscriptionStatus } from "@/lib/billing/subscriptionStatus";
+import { getAccessiblePlantLineIds, getCurrentUserRole, phase1Context } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -192,19 +191,45 @@ async function getOverviewStats(params: {
 
 export async function GET(request: NextRequest) {
   try {
-    const {
-      data: { user },
-      error: authError,
-    } = await (await supabaseServer()).auth.getUser();
-
-    if (!user || authError) {
-      return apiJson({ error: "Not authenticated" }, { status: 401 });
-    }
-
+    const { context, response } = await phase1Context(false, request);
+    if (!context) return response!;
     const supabase = getSupabaseAdmin();
-    const resolved = await resolveCompanyForUser(supabase, user.id, "id, company_name");
-    if (!resolved) {
-      return apiJson({ error: "Company not found" }, { status: 404 });
+    const { data: company, error: companyError } = await supabase.from('companies').select('company_name').eq('id', context.companyId).maybeSingle();
+    if (companyError || !company) return apiJson({ error: 'Company not found.' }, { status: 404 });
+
+    if (getCurrentUserRole(context) !== 'company_admin') {
+      const scope = await getAccessiblePlantLineIds(context);
+      let batches: any[] = [];
+      if (scope.lineIds.length) {
+        for (let offset = 0; ; offset += 1000) {
+          const { data, error } = await supabase.from('code_generation_batches').select('id,generation_family,generated_qty')
+            .eq('company_id', context.companyId).in('production_line_id', scope.lineIds).in('status', ['SUCCESS', 'PARTIAL_FAILED']).range(offset, offset + 999);
+          if (error) return apiJson({ error: 'Unable to load assigned line activity.' }, { status: 500 });
+          batches.push(...(data || []));
+          if (!data || data.length < 1000) break;
+        }
+      }
+      const counts = { units: 0, boxes: 0, cartons: 0, pallets: 0 };
+      const batchIds = batches.map((batch) => String(batch.id));
+      for (const [key, table] of [['units', 'labels_units'], ['boxes', 'boxes'], ['cartons', 'cartons'], ['pallets', 'pallets']] as const) {
+        for (let start = 0; start < batchIds.length; start += 250) {
+          const { count, error } = await supabase.from(table).select('id', { count: 'exact', head: true }).eq('company_id', context.companyId).in('generation_batch_id', batchIds.slice(start, start + 250));
+          if (error) return apiJson({ error: 'Unable to count assigned line labels.' }, { status: 500 });
+          counts[key] += Number(count || 0);
+        }
+      }
+      const [{ count: skuCount }, { count: scanCount }] = await Promise.all([
+        supabase.from('skus').select('id', { count: 'exact', head: true }).eq('company_id', context.companyId).is('deleted_at', null),
+        scope.lineIds.length ? supabase.from('aggregation_sessions').select('id', { count: 'exact', head: true }).eq('company_id', context.companyId).in('production_line_id', scope.lineIds) : Promise.resolve({ count: 0 }),
+      ]);
+      const totalLabels = counts.units + counts.boxes + counts.cartons + counts.pallets;
+      return apiJson({
+        role: getCurrentUserRole(context), company_id: context.companyId, company_name: company.company_name,
+        subscription: { plan_name: 'Managed by Company Admin', is_free: true, status: 'Company plan access', status_code: 'active_subscription', subscription_starts_at: null, subscription_ends_at: null, renewal_at: null },
+        entitlement: { seat_usage: 0, seat_limit: 0, generation_usage_total: 0, generation_remaining_total: 0, remaining: {}, limits: {}, state: 'scoped' },
+        kpis: { total_skus: skuCount || 0, total_handsets: 0, total_scans: scanCount || 0, total_seats: 0, total_labels_generated: totalLabels, total_sscc_generated: counts.boxes + counts.cartons + counts.pallets },
+        generation_breakdown: counts, recent_activity: [], scope: { plant_ids: scope.plantIds, production_line_ids: scope.lineIds },
+      });
     }
 
     const includeActivity = request.nextUrl.searchParams.get("scope") !== "core";
@@ -214,13 +239,13 @@ export async function GET(request: NextRequest) {
 
     const stats = await getOverviewStats({
       supabase,
-      companyId: resolved.companyId,
-      companyName: (resolved.company?.company_name as string) ?? null,
+      companyId: context.companyId,
+      companyName: (company.company_name as string) ?? null,
       includeActivity,
       debug,
     });
 
-    return apiJson(stats);
+    return apiJson({ ...stats, role: 'company_admin' });
   } catch (err: any) {
     return apiJson({ error: err?.message || String(err) }, { status: 500 });
   }

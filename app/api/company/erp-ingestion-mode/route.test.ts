@@ -70,7 +70,7 @@ describe("ERP ingestion mode route", () => {
     mockState.ownerOk = false;
     const { GET } = await import("@/app/api/company/erp-ingestion-mode/route");
 
-    const res = await GET();
+    const res = await GET(new Request("http://localhost/api/company/erp-ingestion-mode"));
     expect(res.status).toBe(403);
   });
 

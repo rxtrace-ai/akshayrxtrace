@@ -44,7 +44,7 @@ export async function POST(req: Request) {
     .single();
 
   if (error) {
-    return apiJson({ success: false, error: error.message }, { status: 500 });
+    return apiJson({ success: false, error: 'Unable to revoke this handset invitation right now.' }, { status: 500 });
   }
 
   await insertHandsetLog({

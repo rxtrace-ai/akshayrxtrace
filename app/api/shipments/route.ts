@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
+import { phase1Context, canUsePlant, canUseLine, hasPermission, getCurrentUserRole, canAccessGenerationBatch } from '@/lib/phase1/auth';
 import { isEveryPalletHierarchyComplete, isShipmentHierarchyComplete } from '@/lib/traceability/shipment';
 
 export const runtime = 'nodejs';
@@ -44,20 +44,22 @@ async function attachHierarchyTraceEvents(admin: ReturnType<typeof getSupabaseAd
   return true;
 }
 
-export async function GET() {
-  const { context, response } = await phase1Context();
+export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'shipment.create')) return NextResponse.json({ success: false, errors: ['Your role cannot view shipment records.'] }, { status: 403 });
   const { data, error } = await getSupabaseAdmin().from('shipments')
     .select('*,shipment_pallets(pallet_id,pallets(id,sscc)),traceability_events(id,event_type,event_time,request_id)')
     .eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(200);
   if (error) return NextResponse.json({ success: false, errors: ['Unable to load shipments'] }, { status: 500 });
   const items: any[] = [];
-  for (const item of data || []) if (await canUsePlant(context, item.plant_id)) items.push(item);
+  const role = getCurrentUserRole(context);
+  for (const item of data || []) if (await canUsePlant(context, item.plant_id) && (role !== 'line_supervisor' || Boolean(item.production_line_id)) && (!item.production_line_id || await canUseLine(context, item.plant_id, item.production_line_id))) items.push(item);
   return NextResponse.json({ success: true, data: { items }, errors: [] });
 }
 
 export async function POST(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'shipment.create')) return NextResponse.json({ success: false, errors: ['Your role cannot create shipments. Ask a company or plant manager for access.'] }, { status: 403 });
   let body: any;
@@ -92,8 +94,15 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: true, requestId, status: replay.status, data: replay, errors: [] });
   }
 
-  const { data: pallets, error: palletError } = await admin.from('pallets').select('id,sscc,sku_id,unit_sku_master_id').eq('company_id', context.companyId).in('id', palletIds);
+  const { data: pallets, error: palletError } = await admin.from('pallets').select('id,sscc,sku_id,unit_sku_master_id,generation_batch_id').eq('company_id', context.companyId).in('id', palletIds);
   if (palletError || (pallets || []).length !== palletIds.length) return NextResponse.json({ success: false, requestId, status: 'rejected', errors: ['One or more pallets are unavailable in this company'] }, { status: 400 });
+  if ((pallets || []).some((pallet: any) => !pallet.generation_batch_id)) return NextResponse.json({ success: false, requestId, status: 'rejected', errors: ['One or more pallets do not have a verified production-line assignment'] }, { status: 403 });
+  const generationBatchIds = [...new Set((pallets || []).map((pallet: any) => pallet.generation_batch_id).filter(Boolean).map(String))];
+  const { data: generationBatches, error: generationBatchError } = await admin.from('code_generation_batches').select('id,company_id,plant_id,production_line_id').eq('company_id', context.companyId).in('id', generationBatchIds);
+  if (generationBatchError || (generationBatches || []).length !== generationBatchIds.length) return NextResponse.json({ success: false, requestId, status: 'error', errors: ['Unable to verify pallet production-line assignments'] }, { status: 500 });
+  for (const batch of generationBatches || []) {
+    if ((batch.plant_id && batch.plant_id !== plantId) || !await canAccessGenerationBatch(context, batch)) return NextResponse.json({ success: false, requestId, status: 'forbidden', errors: ['You do not have access to one or more selected pallets.'] }, { status: 403 });
+  }
   const { data: alreadyAssigned, error: assignmentError } = await admin.from('shipment_pallets').select('pallet_id').eq('company_id', context.companyId).in('pallet_id', palletIds).is('released_at', null);
   if (assignmentError) return NextResponse.json({ success: false, requestId, status: 'error', errors: ['Unable to verify pallet assignment'] }, { status: 500 });
   if (alreadyAssigned?.length) return NextResponse.json({ success: false, requestId, status: 'rejected', errors: ['A selected pallet is already assigned to a shipment'] }, { status: 409 });

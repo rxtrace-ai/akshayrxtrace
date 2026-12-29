@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 import { filterAcceptedUnitLabels } from '@/lib/printCenter/selection';
 
 const LEVELS = ['unit', 'box', 'carton', 'pallet'] as const;
@@ -17,9 +17,11 @@ async function allRows(makeQuery: (from: number, to: number) => any) {
 }
 
 export async function GET(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'print.execute') && !hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role can view information but cannot print labels.' }, { status: 403 });
   const admin = getSupabaseAdmin();
+  const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
   const url = new URL(req.url);
   const skuCode = url.searchParams.get('sku_code')?.trim().toUpperCase();
   const requestedGenerationBatchId = url.searchParams.get('generation_batch_id')?.trim() || null;
@@ -46,10 +48,12 @@ export async function GET(req: Request) {
   if (!normalizedCode) return NextResponse.json({ items: [] });
 
   const { data: generations, error: generationError } = await allRows((from, to) => admin.from('code_generation_batches')
-    .select('id,generation_family,sku_code_snapshot,product_batch_snapshot,unit_sku_master_id,symbol_type,created_at')
+    .select('id,generation_family,sku_code_snapshot,product_batch_snapshot,unit_sku_master_id,symbol_type,created_at,plant_id,production_line_id')
     .eq('company_id', context.companyId).ilike('sku_code_snapshot', normalizedCode).order('created_at', { ascending: false }).range(from, to));
   if (generationError) return NextResponse.json({ error: 'Unable to load accepted print batches' }, { status: 500 });
-  const selectedGenerations = requestedGenerationBatchId ? (generations || []).filter((row: any) => row.id === requestedGenerationBatchId) : (generations || []);
+  const accessibleGenerations = [];
+  for (const generation of generations || []) if (role === 'company_admin' || (generation.plant_id && generation.production_line_id && await canUseLine(context, generation.plant_id, generation.production_line_id))) accessibleGenerations.push(generation);
+  const selectedGenerations = requestedGenerationBatchId ? accessibleGenerations.filter((row: any) => row.id === requestedGenerationBatchId) : accessibleGenerations;
   if (requestedGenerationBatchId && !selectedGenerations.length) return NextResponse.json({ error: 'Generated batch was not found for this company and SKU' }, { status: 404 });
   const generationIds = selectedGenerations.map((row: any) => row.id);
   const byLevel = Object.fromEntries(LEVELS.map((level) => [level, new Map<string, number>()])) as Record<Level, Map<string, number>>;

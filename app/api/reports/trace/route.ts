@@ -3,7 +3,7 @@ import { apiJson } from '@/lib/api/response';
 import PDFDocument from "pdfkit";
 import { writeAuditLog } from "@/lib/audit";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { supabaseServer } from "@/lib/supabase/server";
+import { getAccessibleTraceCodes, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,36 +22,16 @@ function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
 
 export async function GET(req: Request) {
   const supabase = getSupabaseAdmin();
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'export.reports')) return apiJson({ error: 'Your role cannot export traceability reports.' }, { status: 403 });
   const { searchParams } = new URL(req.url);
 
   const code = searchParams.get("code");
   const format = searchParams.get("format"); // csv | pdf
 
-  const {
-    data: { user },
-    error: authError,
-  } = await (await supabaseServer()).auth.getUser();
-
-  if (!user || authError) {
-    return apiJson({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  const { data: company, error: companyError } = await supabase
-    .from("companies")
-    .select("id")
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  if (companyError) {
-    return apiJson({ error: companyError.message }, { status: 500 });
-  }
-
-  if (!company?.id) {
-    return apiJson({ error: "Company not found" }, { status: 404 });
-  }
-
-  const companyId = company.id as string;
-  const actor = user.email || user.id;
+  const companyId = context.companyId;
+  const actor = context.userId;
   const auditBase = {
     companyId,
     actor,
@@ -99,16 +79,23 @@ export async function GET(req: Request) {
       // do not fail response because auditing failed
     }
     return apiJson(
-      { error: error.message },
+      { error: 'Unable to create the traceability report right now.' },
       { status: 500 }
     );
+  }
+
+  let rows = data || [];
+  if (getCurrentUserRole(context) !== 'company_admin') {
+    const accessibleCodes = await getAccessibleTraceCodes(context);
+    if (!accessibleCodes.has(code)) return apiJson({ error: 'You do not have access to this traceability record.' }, { status: 404 });
+    rows = rows.filter((row: any) => accessibleCodes.has(String(row.code)) && (!row.parent_code || accessibleCodes.has(String(row.parent_code))));
   }
 
   /* ================= CSV EXPORT ================= */
   if (format === "csv") {
     const csv = [
       "Level,Code,Parent Level,Parent Code",
-      ...(data || []).map(
+      ...rows.map(
         (r: any) =>
           `"${r.level}","${r.code}","${r.parent_level || ""}","${r.parent_code || ""}"`
       ),
@@ -118,7 +105,7 @@ export async function GET(req: Request) {
       await writeAuditLog({
         ...auditBase,
         status: "success",
-        metadata: { ...auditBase.metadata, rows: (data || []).length },
+        metadata: { ...auditBase.metadata, rows: rows.length },
       });
     } catch {
       // do not fail response because auditing failed
@@ -151,7 +138,7 @@ export async function GET(req: Request) {
       doc.text(`Generated: ${new Date().toLocaleString()}`);
       doc.moveDown();
 
-      data?.forEach((r: any) => {
+      rows.forEach((r: any) => {
         doc
           .fontSize(10)
           .text(
@@ -169,7 +156,7 @@ export async function GET(req: Request) {
       await writeAuditLog({
         ...auditBase,
         status: "success",
-        metadata: { ...auditBase.metadata, rows: (data || []).length },
+        metadata: { ...auditBase.metadata, rows: rows.length },
       });
     } catch {
       // do not fail response because auditing failed

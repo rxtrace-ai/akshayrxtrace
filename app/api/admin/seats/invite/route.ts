@@ -1,58 +1,49 @@
 import { apiJson } from '@/lib/api/response';
-import { supabaseServer } from "@/lib/supabase/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { resolveCompanyForUser } from "@/lib/company/resolve";
 import { sendInviteEmail } from "@/lib/email";
+import { canUsePlant, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 
 const VALID_ROLES = new Set(["admin", "company_admin", "plant_manager", "line_supervisor", "operator", "auditor", "viewer"]);
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function roleForRpc(role: string) {
-  if (role === "company_admin") return "admin";
-  if (role === "viewer") return "auditor";
-  return role;
-}
-
 export async function POST(req: Request) {
   try {
-  const supabase = await supabaseServer();
-  const { data: { user }, error: authError } = await supabase.auth.getUser();
-  if (authError || !user) return apiJson({ success: false, error: "Permission denied" }, { status: 401 });
-
-  const resolved = await resolveCompanyForUser(supabase, user.id, "id, company_name");
-  if (!resolved) return apiJson({ success: false, error: "Permission denied" }, { status: 403 });
-
-  let canInvite = resolved.isOwner;
-  if (!canInvite) {
-    const { data: inviterSeat, error } = await supabase.from("seats").select("id,role")
-      .eq("company_id", resolved.companyId).eq("user_id", user.id).eq("status", "active").maybeSingle();
-    if (error) {
-      console.error("Seat invitation permission lookup failed", error);
-      return apiJson({ success: false, error: "Database error" }, { status: 500 });
-    }
-    canInvite = Boolean(inviterSeat?.id && ["admin", "company_admin"].includes(String(inviterSeat.role || "").toLowerCase()));
-  }
-  if (!canInvite) return apiJson({ success: false, error: "Permission denied" }, { status: 403 });
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'seats.manage')) return apiJson({ success: false, error: "Your role cannot invite users." }, { status: 403 });
+  const admin = getSupabaseAdmin();
+  const { data: company, error: companyError } = await admin.from('companies').select('company_name').eq('id', context.companyId).maybeSingle();
+  if (companyError || !company) return apiJson({ success: false, error: 'Unable to load company details.' }, { status: 500 });
+  const resolved = { companyId: context.companyId, company };
+  const user = { id: context.userId };
+  const actorRole = normalizeEnterpriseRole(context.seatRole, context.isOwner);
 
   const body = await req.json().catch(() => null);
   if (!body || typeof body !== "object") return apiJson({ success: false, error: "Invalid invitation details" }, { status: 400 });
   const email = String(body.email || "").trim().toLowerCase();
   const role = String(body.role || "operator").trim().toLowerCase();
   const fullName = String(body.full_name || "").trim();
-  const plantIds = Array.isArray(body.plant_ids) ? [...new Set(body.plant_ids.map(String).filter(Boolean))] : [];
-  const lineIds = Array.isArray(body.line_ids) ? [...new Set(body.line_ids.map(String).filter(Boolean))] : [];
+  if (fullName.length > 120) return apiJson({ success: false, error: "Name must be 120 characters or fewer." }, { status: 400 });
+  const plantIds: string[] = Array.isArray(body.plant_ids) ? [...new Set((body.plant_ids as unknown[]).map(String).filter(Boolean))] : [];
+  const lineIds: string[] = Array.isArray(body.line_ids) ? [...new Set((body.line_ids as unknown[]).map(String).filter(Boolean))] : [];
   if (!EMAIL_PATTERN.test(email)) return apiJson({ success: false, error: "Invalid email" }, { status: 400 });
   if (!VALID_ROLES.has(role)) return apiJson({ success: false, error: "Select a valid role" }, { status: 400 });
+  if ((role === 'company_admin' || role === 'admin') && actorRole !== 'company_admin') return apiJson({ success: false, error: 'Only a Company Admin can assign Company Admin access.' }, { status: 403 });
+  if (actorRole === 'plant_manager' && !['operator', 'line_supervisor'].includes(role)) return apiJson({ success: false, error: 'Plant Managers can assign Operator or Line Supervisor roles in their assigned plants.' }, { status: 403 });
 
-  const admin = getSupabaseAdmin();
   if (plantIds.length) {
-    const { data: plants, error } = await admin.from("plants").select("id").eq("company_id", resolved.companyId).in("id", plantIds);
+    const { data: plants, error } = await admin.from("plants").select("id").eq("company_id", resolved.companyId).eq('status', 'active').in("id", plantIds);
     if (error) {
       console.error("Seat invitation plant validation failed", error);
       return apiJson({ success: false, error: "Database error" }, { status: 500 });
     }
     if ((plants || []).length !== plantIds.length) return apiJson({ success: false, error: "Selected plant is not available in this company" }, { status: 400 });
+    if (actorRole === 'plant_manager') {
+      for (const plantId of plantIds) if (!await canUsePlant(context, plantId)) return apiJson({ success: false, error: 'You can assign users only within your assigned plants.' }, { status: 403 });
+    }
   }
+  if (actorRole === 'plant_manager' && !plantIds.length) return apiJson({ success: false, error: 'Assign at least one of your plants before sending this invitation.' }, { status: 400 });
+  if (['operator', 'line_supervisor'].includes(role) && !lineIds.length) return apiJson({ success: false, error: 'Assign this user to at least one production line.' }, { status: 400 });
   let validatedLines: Array<{ id: string; plant_id: string }> = [];
   if (lineIds.length) {
     const { data, error } = await admin.from("plant_production_lines").select("id,plant_id").eq("company_id", resolved.companyId).in("id", lineIds).eq("is_active", true);
@@ -92,8 +83,10 @@ export async function POST(req: Request) {
   const { data, error } = await admin.rpc("create_seat_invitation_atomic", {
     p_company_id: resolved.companyId,
     p_email: email,
-    p_role: roleForRpc(role),
+    p_role: role,
     p_plant_ids: plantIds,
+    p_line_ids: lineIds,
+    p_full_name: fullName || null,
     p_invited_by: user.id,
   });
   if (error) {
@@ -116,20 +109,7 @@ export async function POST(req: Request) {
     return apiJson({ success: false, error: "Invitation service error" }, { status: 500 });
   }
 
-  const seatId = String(rpcPayload.seat.id);
-  const { data: seat, error: seatUpdateError } = await admin.from("seats").update({ full_name: fullName || null, role, updated_at: new Date().toISOString() })
-    .eq("id", seatId).eq("company_id", resolved.companyId).select("*").single();
-  if (seatUpdateError) {
-    console.error("Seat invitation name/role update failed", seatUpdateError);
-    return apiJson({ success: false, error: "Database error" }, { status: 500 });
-  }
-  if (validatedLines.length) {
-    const { error: lineInsertError } = await admin.from("seat_line_assignments").insert(validatedLines.map((line) => ({ company_id: resolved.companyId, seat_id: seatId, plant_id: line.plant_id, production_line_id: line.id, status: "pending" })));
-    if (lineInsertError) {
-      console.error("Seat invitation line assignment failed", lineInsertError);
-      return apiJson({ success: false, error: "Database error" }, { status: 500 });
-    }
-  }
+  const seat = rpcPayload.seat;
 
   let deliveryStatus: "sent" | "failed" = "failed";
   try {

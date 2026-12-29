@@ -1,43 +1,34 @@
 import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
-import { supabaseServer } from "@/lib/supabase/server";
-import { resolveCompanyForUser } from "@/lib/company/resolve";
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { writeAuditLog } from "@/lib/audit";
+import { canUsePlant, hasPermission, phase1Context } from '@/lib/phase1/auth';
 
 export async function POST(
   _req: Request,
   ctx: { params: Promise<{ id: string }> }
 ) {
   const params = await ctx.params;
-  const supabase = await supabaseServer();
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
-
-  if (authError || !user) {
-    return apiJson({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const resolved = await resolveCompanyForUser(supabase, user.id, "id");
-  if (!resolved || !resolved.isOwner) {
-    return apiJson({ error: "Forbidden" }, { status: 403 });
-  }
+  const { context, response } = await phase1Context(false, _req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'plants.manage')) return apiJson({ error: 'Only a Company Admin or assigned Plant Manager can manage plants.' }, { status: 403 });
 
   const plantId = String(params?.id || "").trim();
   if (!plantId) {
     return apiJson({ error: "Invalid plant id" }, { status: 400 });
   }
 
-  const { data: existing, error: findError } = await supabase
+  if (!context.isOwner && !await canUsePlant(context, plantId)) return apiJson({ error: 'You do not have access to this plant.' }, { status: 403 });
+  const admin = getSupabaseAdmin();
+  const { data: existing, error: findError } = await admin
     .from("plants")
     .select("id, status")
     .eq("id", plantId)
-    .eq("company_id", resolved.companyId)
+    .eq("company_id", context.companyId)
     .maybeSingle();
 
   if (findError) {
-    return apiJson({ error: findError.message }, { status: 500 });
+    return apiJson({ error: 'Unable to check plant status right now.' }, { status: 500 });
   }
 
   if (!existing) {
@@ -48,7 +39,7 @@ export async function POST(
     return apiJson({ success: true, already_deactivated: true });
   }
 
-  const { data: updated, error: updateError } = await supabase
+  const { data: updated, error: updateError } = await admin
     .from("plants")
     .update({
       status: "deactivated",
@@ -56,20 +47,20 @@ export async function POST(
       updated_at: new Date().toISOString(),
     })
     .eq("id", plantId)
-    .eq("company_id", resolved.companyId)
+    .eq("company_id", context.companyId)
     .select(
       "id, name, street_address, city_state, location_description, status, activated_at, created_at, updated_at"
     )
     .single();
 
   if (updateError) {
-    return apiJson({ error: updateError.message }, { status: 500 });
+    return apiJson({ error: 'Unable to deactivate this plant right now.' }, { status: 500 });
   }
 
   try {
     await writeAuditLog({
-      companyId: resolved.companyId,
-      actor: user.id,
+      companyId: context.companyId,
+      actor: context.userId,
       action: "PLANT_DEACTIVATED",
       status: "success",
       metadata: { plant_id: plantId },

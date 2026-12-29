@@ -3,9 +3,10 @@ import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { phase1Context, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
 import { canSavePrinterProfile, validatePrinterProfile } from '@/lib/printCenter/printer';
 
-export async function GET() {
-  const { context, response } = await phase1Context();
+export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'print.execute') && !hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role cannot view printer profiles.' }, { status: 403 });
   const { data, error } = await getSupabaseAdmin().from('print_printer_profiles').select('*').eq('company_id', context.companyId).eq('is_active', true).order('plant_id').order('production_line').order('printer_name');
   if (error) return NextResponse.json({ error: 'Unable to load printer profiles' }, { status: 500 });
   const items: any[] = [];
@@ -14,7 +15,7 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'print.manage')) return NextResponse.json({ error: 'Your role cannot manage printer profiles.' }, { status: 403 });
   let body: any;
@@ -49,7 +50,7 @@ export async function POST(req: Request) {
 }
 
 export async function PATCH(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'print.manage')) return NextResponse.json({ error: 'Your role cannot manage printer profiles.' }, { status: 403 });
   let body: any;

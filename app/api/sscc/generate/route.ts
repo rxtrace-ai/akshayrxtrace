@@ -2,8 +2,6 @@ import { deleteConfirmedRows, insertConfirmedRows, requireRefund } from '@/lib/c
 import { generationOperation } from '@/lib/codeGeneration/operation';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { supabaseServer } from '@/lib/supabase/server';
-import { resolveCompanyIdFromRequest } from '@/lib/company/resolve';
 import { enforceEntitlement } from '@/lib/entitlement/enforce';
 import { UsageType } from '@/lib/entitlement/usageTypes';
 import { computeGs1CheckDigit } from '@/app/lib/sscc';
@@ -199,26 +197,12 @@ async function consumeLevelQuota(params: {
 async function generate(req: Request) {
   let batchLog: { id: string; batchNo: string } | null = null;
   try {
-    const { context, response: authResponse } = await phase1Context();
+    const { context, response: authResponse } = await phase1Context(false, req);
     if (!context) return authResponse!;
     if (!hasPermission(context, 'sscc.generate')) return NextResponse.json({ success: false, error: { code: 'FORBIDDEN', message: 'Your role cannot generate SSCCs.' } }, { status: 403 });
     const supabase = getSupabaseAdmin();
-    const server = await supabaseServer();
-    const {
-      data: { user },
-      error: authError,
-    } = await server.auth.getUser();
-
-    if (authError || !user) {
-      const response = errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
-      return NextResponse.json(response.payload, { status: response.status });
-    }
-
-    const authCompanyId = await resolveCompanyIdFromRequest(req);
-    if (!authCompanyId) {
-      const response = errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
-      return NextResponse.json(response.payload, { status: response.status });
-    }
+    const user = { id: context.userId };
+    const authCompanyId = context.companyId;
 
     const body = await req.json();
     const idempotencyKey =
@@ -258,6 +242,8 @@ async function generate(req: Request) {
       sscc_company_prefix,
       sscc_extension_digit,
     } = body;
+    const operationalPlantId = typeof body?.plant_id === 'string' ? body.plant_id : null;
+    const operationalLineId = typeof body?.production_line_id === 'string' ? body.production_line_id : null;
 
     const legacyFieldsProvided = LEGACY_SSCC_FIELDS.filter((field) => body?.[field] !== undefined);
     if (legacyFieldsProvided.length > 0) {
@@ -327,6 +313,8 @@ async function generate(req: Request) {
     const baseExt = Number(sscc_extension_digit || 0);
     batchLog = await createCodeGenerationBatch({
       companyId: authCompanyId,
+      plantId: operationalPlantId,
+      productionLineId: operationalLineId,
       generationFamily: 'SSCC',
       source: 'MANUAL',
       unitSkuMasterId: unit_sku_master_id.trim(),
@@ -580,7 +568,7 @@ async function generate(req: Request) {
         const children = insertedBoxes.filter((box: any) => box.carton_id === carton.id);
         if (!children.length) return null;
         return {
-          company_id: authCompanyId, event_type: 'aggregation', event_time: eventTime,
+          company_id: authCompanyId, production_line_id: operationalLineId, event_type: 'aggregation', event_time: eventTime,
           business_step: 'urn:epcglobal:cbv:bizstep:packing', disposition: 'urn:epcglobal:cbv:disp:in_progress',
           request_id: `sscc-aggregation:${batchLogId}:carton:${carton.id}`, correlation_id: batchLogId,
           created_by: user.id,
@@ -590,7 +578,7 @@ async function generate(req: Request) {
             parentID: `https://id.gs1.org/00/${carton.sscc}`,
             childEPCs: children.map((box: any) => `https://id.gs1.org/00/${box.sscc}`),
             ilmd: { lotNumber: sku.batch, itemExpirationDate: sku.expiry },
-            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': null, 'rxtrace:operatorId': user.id,
+            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId, 'rxtrace:operatorId': user.id,
             'rxtrace:deviceId': null, 'rxtrace:requestId': `sscc-aggregation:${batchLogId}:carton:${carton.id}`,
             'rxtrace:parentCode': carton.sscc, 'rxtrace:parentLevel': 'carton',
             'rxtrace:sscc': carton.sscc, 'rxtrace:ssccWithAi': `(00)${carton.sscc}`,
@@ -603,7 +591,7 @@ async function generate(req: Request) {
         const children = insertedCartons.filter((carton: any) => carton.pallet_id === pallet.id);
         if (!children.length) return null;
         return {
-          company_id: authCompanyId, event_type: 'aggregation', event_time: eventTime,
+          company_id: authCompanyId, production_line_id: operationalLineId, event_type: 'aggregation', event_time: eventTime,
           business_step: 'urn:epcglobal:cbv:bizstep:packing', disposition: 'urn:epcglobal:cbv:disp:in_progress',
           request_id: `sscc-aggregation:${batchLogId}:pallet:${pallet.id}`, correlation_id: batchLogId,
           created_by: user.id,
@@ -613,7 +601,7 @@ async function generate(req: Request) {
             parentID: `https://id.gs1.org/00/${pallet.sscc}`,
             childEPCs: children.map((carton: any) => `https://id.gs1.org/00/${carton.sscc}`),
             ilmd: { lotNumber: sku.batch, itemExpirationDate: sku.expiry },
-            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': null, 'rxtrace:operatorId': user.id,
+            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId, 'rxtrace:operatorId': user.id,
             'rxtrace:deviceId': null, 'rxtrace:requestId': `sscc-aggregation:${batchLogId}:pallet:${pallet.id}`,
             'rxtrace:parentCode': pallet.sscc, 'rxtrace:parentLevel': 'pallet',
             'rxtrace:sscc': pallet.sscc, 'rxtrace:ssccWithAi': `(00)${pallet.sscc}`,
@@ -693,7 +681,7 @@ async function generate(req: Request) {
       return NextResponse.json(response.payload, { status: response.status });
     }
 
-    const response = errorResponse('INTERNAL_ERROR', err?.message || 'SSCC generation failed', 500);
+    const response = errorResponse('INTERNAL_ERROR', 'SSCC generation could not be completed. Keep the request ID and check its status before retrying.', 500);
     return NextResponse.json(response.payload, { status: response.status });
   }
 }

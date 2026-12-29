@@ -1,29 +1,16 @@
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { resolveCompanyForUser } from "@/lib/company/resolve";
-import { supabaseServer } from "@/lib/supabase/server";
+import { getCurrentUserRole, phase1Context } from "@/lib/phase1/auth";
 
 export async function getCompanyUserContext() {
-  const supabase = await supabaseServer();
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
-
-  if (authError || !user) {
-    return { ok: false as const, status: 401, error: "Unauthorized" };
-  }
-
-  const admin = getSupabaseAdmin();
-  const resolved = await resolveCompanyForUser(admin, user.id, "id");
-  if (!resolved) {
-    return { ok: false as const, status: 403, error: "Forbidden" };
-  }
+  const { context } = await phase1Context();
+  if (!context) return { ok: false as const, status: 401, error: "Sign in with an active company account." };
+  if (getCurrentUserRole(context) !== "company_admin") return { ok: false as const, status: 403, error: "Only a Company Admin can manage handsets." };
 
   return {
     ok: true as const,
-    userId: user.id,
-    companyId: resolved.companyId,
-    supabase: admin,
+    userId: context.userId,
+    companyId: context.companyId,
+    supabase: getSupabaseAdmin(),
   };
 }
 

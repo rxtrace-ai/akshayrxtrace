@@ -42,7 +42,7 @@ export async function POST(req: Request) {
     .maybeSingle();
 
   if (error) {
-    return apiJson({ success: false, error: error.message }, { status: 500 });
+    return apiJson({ success: false, error: 'Unable to update high-scan access right now.' }, { status: 500 });
   }
   if (!handset || handset.company_id !== companyId) {
     return apiJson({ success: false, error: "Handset not found" }, { status: 404 });

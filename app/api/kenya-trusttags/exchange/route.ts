@@ -23,9 +23,9 @@ function profileFrom(config: any, enabled: boolean): KenyaProfile {
 function safeFilePart(value: string) { return value.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 60) || 'exchange'; }
 
 async function authorize(req: Request, write = false) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return { response } as const;
-  if (!hasPermission(context, 'export.epcis') || (write && !hasPermission(context, 'export.epcis'))) {
+  if ((!write && !hasPermission(context, 'export.epcis')) || (write && !hasPermission(context, 'regulatory.export'))) {
     return { response: NextResponse.json({ success: false, error: 'Your role cannot create regulatory exports.' }, { status: 403 }) } as const;
   }
   return { context, admin: getSupabaseAdmin() } as const;
@@ -39,7 +39,7 @@ export async function GET(req: Request) {
     const access = regulatoryExchangeAccess(context.seatRole, context.isOwner);
     let options = await listExchangeOptions(admin, context.companyId);
     let allowedShipmentIds: string[] | null = null;
-    if (access.requiresShipment) {
+    if (access.requiresShipment || access.requiresPlant) {
       const scopedShipments = [];
       for (const shipment of options.shipments as any[]) {
         const plantAllowed = shipment.plant_id ? await canUsePlant(context, String(shipment.plant_id)) : false;
@@ -80,7 +80,7 @@ export async function GET(req: Request) {
       exports: exportsResult.data || [], imports: importsResult.data || [], exportEvents: exportEventsResult.data || [], exportDownloads: exportDownloadsResult.data || [],
       permissions: { canExport: access.canCreate, canDownload: access.canDownload, canConfigure: access.canConfigure, requiresShipment: access.requiresShipment, isLineSupervisor: access.isLineSupervisor, canImport: access.canImport } });
   } catch (error) {
-    return NextResponse.json({ success: false, error: error instanceof Error ? error.message : 'Unable to load Kenya / TrustTags exchange.' }, { status: 500 });
+    return NextResponse.json({ success: false, error: 'Unable to load Kenya / TrustTags exchange right now.' }, { status: 500 });
   }
 }
 
@@ -179,6 +179,6 @@ export async function POST(req: Request) {
     return NextResponse.json({ success: true, manifest: result?.manifest, duplicate: Boolean(result?.duplicate), validation: resultValidation, fileName, fileType, version: KENYA_ADAPTER.adapterVersion, rowCount, checksum, createdAt, downloadUrl: `/api/kenya-trusttags/exports/${result?.manifest?.id}/download`, live_upload: false });
   } catch (error) {
     console.error('Kenya / TrustTags exchange failed', { companyId: context.companyId, userId: context.userId, error });
-    return NextResponse.json({ success: false, error: error instanceof Error ? error.message : 'Kenya / TrustTags exchange failed.' }, { status: 500 });
+    return NextResponse.json({ success: false, error: 'Kenya / TrustTags exchange could not be completed right now.' }, { status: 500 });
   }
 }

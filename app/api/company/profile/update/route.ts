@@ -1,6 +1,7 @@
 import { apiJson } from '@/lib/api/response';
-import { requireOwnerContext } from '@/lib/billing/userSubscriptionAuth';
 import { writeAuditLog } from '@/lib/audit';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,16 +13,18 @@ function normalizeOptionalString(value: unknown) {
 
 export async function POST(req: Request) {
   try {
-    const owner = await requireOwnerContext();
-    if (!owner.ok) return owner.response;
+    const { context, response } = await phase1Context(false, req);
+    if (!context) return response!;
+    if (!hasPermission(context, 'company.manage')) return permissionError('FORBIDDEN', 'Only a Company Admin can manage company settings.', 403, req);
+    const admin = getSupabaseAdmin();
 
     const body = await req.json().catch(() => ({}));
     const { company_name, phone, pan, gst_number, address } = body ?? {};
 
-    const { data: company, error: companyError } = await owner.supabase
+    const { data: company, error: companyError } = await admin
       .from('companies')
       .select('id, company_name, phone, pan, gst_number, address')
-      .eq('id', owner.companyId)
+      .eq('id', context.companyId)
       .maybeSingle();
 
     if (companyError || !company) {
@@ -57,10 +60,10 @@ export async function POST(req: Request) {
       updateData.address = normalizeOptionalString(address);
     }
 
-    const { data: updatedCompany, error: updateError } = await owner.supabase
+    const { data: updatedCompany, error: updateError } = await admin
       .from('companies')
       .update(updateData)
-      .eq('id', owner.companyId)
+      .eq('id', context.companyId)
       .select('id, company_name, phone, pan, gst_number, address, user_id')
       .single();
 
@@ -74,8 +77,8 @@ export async function POST(req: Request) {
 
     try {
       await writeAuditLog({
-        companyId: owner.companyId,
-        actor: owner.userId,
+        companyId: context.companyId,
+        actor: context.userId,
         action: 'COMPANY_PROFILE_UPDATED',
         status: 'success',
         metadata: {
@@ -115,7 +118,7 @@ export async function POST(req: Request) {
   } catch (error: any) {
     console.error('Update company profile error:', error);
     return apiJson(
-      { error: error.message || 'Failed to update company profile' },
+      { error: 'Unable to update company settings right now.' },
       { status: 500 }
     );
   }

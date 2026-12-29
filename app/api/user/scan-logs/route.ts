@@ -1,9 +1,8 @@
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { supabaseServer } from "@/lib/supabase/server";
-import { resolveCompanyForUser } from "@/lib/company/resolve";
 import { buildSafeIlikePattern } from "@/lib/api/filter";
 import { fail, ok } from "@/lib/api/response";
 import { parseExpiryStrict } from "@/lib/scanner/expiry";
+import { canUseLine, canUsePlant, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -91,21 +90,10 @@ function normalizeScanLog(row: ScanLogRow) {
 
 export async function GET(req: Request) {
   try {
-    const supabase = await supabaseServer();
     const admin = getSupabaseAdmin();
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
-
-    if (authError || !user) {
-      return fail("UNAUTHORIZED", "Unauthorized", 401);
-    }
-
-    const resolved = await resolveCompanyForUser(admin, user.id, "id");
-    if (!resolved) {
-      return fail("NOT_FOUND", "Company not found", 404);
-    }
+    const { context, response } = await phase1Context(false, req);
+    if (!context) return response!;
+    if (!hasPermission(context, 'audit.view')) return fail('FORBIDDEN', 'Your role cannot view scan history.', 403);
 
     const params = new URL(req.url).searchParams;
     const page = Math.max(1, toInt(params.get("page"), 1));
@@ -116,26 +104,38 @@ export async function GET(req: Request) {
     const baseQuery = admin
       .from("scan_logs")
       .select("id, scanned_at, raw_scan, parsed, metadata, status, handset_id", { count: "exact" })
-      .eq("company_id", resolved.companyId)
+      .eq("company_id", context.companyId)
       .order("scanned_at", { ascending: false });
 
     const filtered = applyFilters(baseQuery, params).range(fromIndex, toIndex);
     const { data, error, count } = await filtered;
 
     if (error) {
-      return fail("INTERNAL_ERROR", error.message, 500);
+      return fail("INTERNAL_ERROR", "Unable to load scan history right now.", 500);
     }
 
+    const role = getCurrentUserRole(context);
     const rows = (data || []) as ScanLogRow[];
-    const items = rows.map((row) => normalizeScanLog(row));
-    const total = Number(count || 0);
+    const visibleRows: ScanLogRow[] = [];
+    for (const row of rows) {
+      if (role === 'company_admin') { visibleRows.push(row); continue; }
+      const meta = row.metadata || {};
+      const plantId = String((meta as any).plant_id || (meta as any).plantId || '');
+      const lineId = String((meta as any).production_line_id || (meta as any).productionLineId || '');
+      if (!plantId || !await canUsePlant(context, plantId)) continue;
+      if (role === 'line_supervisor' && !lineId) continue;
+      if (lineId && !await canUseLine(context, plantId, lineId)) continue;
+      visibleRows.push(row);
+    }
+    const items = visibleRows.map((row) => normalizeScanLog(row));
+    const total = role === 'company_admin' ? Number(count || 0) : items.length;
 
     return ok({
       items,
       page,
       limit,
       total,
-      has_more: fromIndex + items.length < total,
+      has_more: role === 'company_admin' ? fromIndex + items.length < total : items.length === limit,
     });
   } catch (err: any) {
     return fail("INTERNAL_ERROR", err?.message || "Failed to fetch scan logs", 500);

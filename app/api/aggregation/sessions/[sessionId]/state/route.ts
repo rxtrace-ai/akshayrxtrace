@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1ScanContext, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
+import { phase1ScanContext, canUsePlant, canUseLine, hasPermission, getCurrentUserRole } from '@/lib/phase1/auth';
 
 export const runtime = 'nodejs';
 
@@ -18,6 +18,8 @@ export async function POST(req: Request, route: { params: Promise<{ sessionId: s
   const { data: session } = await admin.from('aggregation_sessions').select('id,plant_id,production_line_id').eq('company_id', context.companyId).eq('id', sessionId).maybeSingle();
   if (!session) return NextResponse.json({ error: 'Aggregation session not found' }, { status: 404 });
   if (!await canUsePlant(context, session.plant_id)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
+  const role = getCurrentUserRole(context);
+  if ((role === 'operator' || role === 'line_supervisor') && !session.production_line_id) return NextResponse.json({ error: 'This session has no production-line assignment. Ask a Plant Manager to review it.' }, { status: 403 });
   if (session.production_line_id && !await canUseLine(context, session.plant_id, session.production_line_id)) return NextResponse.json({ error: 'Production line access denied' }, { status: 403 });
   const { data, error } = await admin.rpc('phase1_transition_aggregation_session', {
     p_company_id: context.companyId,p_session_id: sessionId,p_action: action,p_request_id: requestId,

@@ -1,15 +1,16 @@
 import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context } from '@/lib/phase1/auth';
+import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 import { TrustTagsAdapter, type ProviderEnvironment } from '@/lib/integrations/providerAdapter';
 import { isValidGTIN } from '@/lib/gs1/gtin';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'regulatory.manage')) return permissionError('FORBIDDEN', 'Only a Company Admin can manage TrustTags serial receipts.', 403, req);
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ success: false, errors: ['Invalid JSON body'] }, { status: 400 }); }
   const requestId = String(body?.request_id || req.headers.get('idempotency-key') || '').trim();

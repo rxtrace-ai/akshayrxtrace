@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createHash } from 'node:crypto';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context } from '@/lib/phase1/auth';
+import { canAccessTraceCode, getCurrentUserRole, hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 import { createTrustTagsAggregationPayload, mockTrustTagsResponse } from '@/lib/integrations/trusttags/payload';
 
 export const runtime = 'nodejs';
@@ -9,16 +9,25 @@ export const runtime = 'nodejs';
 export async function GET() {
   const { context, response } = await phase1Context();
   if (!context) return response!;
+  if (!hasPermission(context, 'audit.view')) return permissionError('FORBIDDEN', 'Your role cannot view regulatory submission history.', 403);
   const { data, error } = await getSupabaseAdmin().from('regulatory_transactions')
     .select('id,provider_key,request_id,submission_type,status,request_payload,response_payload,warning_messages,error_messages,attempt_count,submitted_at,last_attempt_at')
     .eq('company_id', context.companyId).order('submitted_at', { ascending: false }).limit(200);
   if (error) return NextResponse.json({ error: 'Unable to load submissions' }, { status: 500 });
-  return NextResponse.json({ items: data || [] });
+  const role = getCurrentUserRole(context);
+  const items = [];
+  for (const item of data || []) {
+    const payload = item.request_payload as Record<string, any> | null;
+    const parentCode = String(payload?.parent?.sscc || payload?.parent_sscc || '');
+    if (role === 'company_admin' || (parentCode && await canAccessTraceCode(context, parentCode))) items.push(item);
+  }
+  return NextResponse.json({ items });
 }
 
 export async function POST(req: Request) {
-  const { context, response } = await phase1Context(true);
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'regulatory.manage')) return permissionError('FORBIDDEN', 'Only a Company Admin can submit regulatory records.', 403, req);
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }
   const requestId = String(body?.request_id || '').trim();

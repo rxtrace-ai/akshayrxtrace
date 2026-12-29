@@ -16,7 +16,7 @@ export async function GET() {
     .order("name", { ascending: true });
 
   if (error) {
-    return apiJson({ error: error.message }, { status: 500 });
+    return apiJson({ error: 'Unable to load available plants right now.' }, { status: 500 });
   }
 
   const plants = [];

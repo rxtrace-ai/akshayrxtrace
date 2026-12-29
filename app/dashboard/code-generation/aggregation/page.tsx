@@ -9,7 +9,7 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 
 type Level = 'box' | 'carton' | 'pallet';
-type Session = { id: string; company_id?: string; parent_level: Level; parent_code: string; status: string; expected_child_count?: number | null; expected_sku_code?: string | null; updated_at?: string };
+type Session = { id: string; company_id?: string; parent_level: Level; parent_code: string; status: string; plant_id?: string | null; production_line_id?: string | null; expected_child_count?: number | null; expected_sku_code?: string | null; updated_at?: string };
 type Scan = { id?: string; code: string; packaging_level: string; scan_status: string; detail?: string | null; scanned_at?: string };
 type BulkLevel = 'unit' | 'box' | 'carton';
 type BulkResult = { index: number; parent: string; child: string; status: 'accepted' | 'rejected'; reason: string; raw: string[] };
@@ -137,7 +137,7 @@ export default function AggregationPage() {
     setBusy(true);
     try {
       const key = `correction:${session.id}:${childCode}:${reason}`;
-      const out = await request('/api/aggregation/deaggregate', { parent_level: childLevel(session.parent_level), parent_code: session.parent_code, child_codes: [childCode], reason, request_id: requestIdFor(key) });
+      const out = await request('/api/aggregation/deaggregate', { parent_level: childLevel(session.parent_level), parent_code: session.parent_code, child_codes: [childCode], reason, request_id: requestIdFor(key), plant_id: session.plant_id, production_line_id: session.production_line_id });
       pendingRequestIds.current.delete(key);
       setMessage(out.duplicate ? 'Correction was already recorded.' : `Removed ${childCode}; audit event recorded.`);
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Correction failed'); }

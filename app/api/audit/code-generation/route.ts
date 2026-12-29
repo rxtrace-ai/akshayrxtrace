@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { supabaseServer } from "@/lib/supabase/server";
-import { resolveCompanyForUser } from "@/lib/company/resolve";
+import { getAccessiblePlantLineIds, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,23 +10,13 @@ function normalizeDigits(input: string) {
 }
 
 export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role cannot view generation history.' }, { status: 403 });
   const supabase = getSupabaseAdmin();
-  const {
-    data: { user },
-    error: authError,
-  } = await (await supabaseServer()).auth.getUser();
-
-  if (!user || authError) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  const resolved = await resolveCompanyForUser(supabase, user.id, "id");
-  if (!resolved?.companyId) {
-    return NextResponse.json({ error: "Company not found" }, { status: 404 });
-  }
 
   const { searchParams } = new URL(req.url);
-  const companyId = resolved.companyId;
+  const companyId = context.companyId;
   const page = Math.max(1, Number.parseInt(String(searchParams.get("page") || "1"), 10) || 1);
   const pageSize = Math.min(100, Math.max(1, Number.parseInt(String(searchParams.get("page_size") || "25"), 10) || 25));
   const fromIndex = (page - 1) * pageSize;
@@ -39,6 +28,11 @@ export async function GET(req: Request) {
     .eq("company_id", companyId)
     .order("created_at", { ascending: false })
     .range(fromIndex, toIndex);
+  if (getCurrentUserRole(context) !== 'company_admin') {
+    const accessible = await getAccessiblePlantLineIds(context);
+    if (!accessible.lineIds.length) return NextResponse.json({ rows: [], total: 0, page, page_size: pageSize });
+    query = query.in('production_line_id', accessible.lineIds);
+  }
 
   const generationFamily = String(searchParams.get("generation_family") || "").trim();
   const status = String(searchParams.get("status") || "").trim();
@@ -81,7 +75,7 @@ export async function GET(req: Request) {
 
   const { data, error, count } = await query;
   if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: 'Unable to load generation history right now.' }, { status: 500 });
   }
 
   return NextResponse.json({

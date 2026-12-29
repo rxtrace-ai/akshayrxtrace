@@ -1,11 +1,11 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, hasPermission } from '@/lib/phase1/auth';
+import { phase1Context, canUsePlant, canUseLine, getCurrentUserRole, hasPermission, permissionError } from '@/lib/phase1/auth';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: Request, { params }: { params: Promise<{ manifestId: string }> }) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'print.execute')) return NextResponse.json({ error: 'Your role cannot change print job status.' }, { status: 403 });
   const { manifestId } = await params;
@@ -15,6 +15,13 @@ export async function POST(req: Request, { params }: { params: Promise<{ manifes
   const requestId = String(body?.request_id || req.headers.get('idempotency-key') || '').trim();
   const reason = body?.reason == null ? null : String(body.reason).trim();
   if (!['queued', 'sent_to_printer', 'printed', 'damaged', 'rejected', 'failed'].includes(status) || !requestId || requestId.length > 120 || (['damaged', 'rejected', 'failed'].includes(status) && !reason)) return NextResponse.json({ error: 'Status, request ID and a reason for failed/damaged/rejected are required' }, { status: 400 });
+  if (['damaged', 'rejected', 'failed'].includes(status) && !hasPermission(context, 'print.review')) return permissionError('FORBIDDEN', 'This status change requires Line Supervisor or Plant Manager access.', 403, req);
+  const admin = getSupabaseAdmin();
+  const { data: manifest, error: manifestError } = await admin.from('print_manifests').select('id,plant_id,production_line_id').eq('company_id', context.companyId).eq('id', manifestId).maybeSingle();
+  if (manifestError) return NextResponse.json({ error: 'Unable to verify print job access.' }, { status: 500 });
+  if (!manifest) return NextResponse.json({ error: 'Print manifest not found in this company.' }, { status: 404 });
+  const role = getCurrentUserRole(context);
+  if (!manifest.plant_id || !await canUsePlant(context, manifest.plant_id) || (role === 'line_supervisor' && !manifest.production_line_id) || (manifest.production_line_id && !await canUseLine(context, manifest.plant_id, manifest.production_line_id))) return permissionError('FORBIDDEN', 'You do not have access to this print job.', 403, req);
   const { data, error } = await getSupabaseAdmin().rpc('phase3_transition_print_manifest', {
     p_company_id: context.companyId, p_manifest_id: manifestId, p_status: status, p_request_id: requestId,
     p_actor_id: context.userId, p_reason: reason, p_event_time: new Date().toISOString(),

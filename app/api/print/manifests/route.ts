@@ -1,18 +1,20 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
+import { phase1Context, canUsePlant, canUseLine, hasPermission, getCurrentUserRole, canAccessGenerationBatch } from '@/lib/phase1/auth';
 import { createPrintManifestSelection } from '@/lib/printCenter/selection';
 
 export const runtime = 'nodejs';
 
-export async function GET() {
-  const { context, response } = await phase1Context();
+export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'print.execute') && !hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role cannot view print history.' }, { status: 403 });
   const admin = getSupabaseAdmin();
   const { data, error } = await admin.from('print_manifests').select('*').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(100);
   if (error) return NextResponse.json({ error: 'Unable to load print manifests' }, { status: 500 });
   const visible: any[] = [];
-  for (const item of data || []) if (await canUsePlant(context, item.plant_id) && (!item.production_line_id || await canUseLine(context, item.plant_id, item.production_line_id))) visible.push(item);
+  const role = getCurrentUserRole(context);
+  for (const item of data || []) if (await canUsePlant(context, item.plant_id) && (role !== 'line_supervisor' || Boolean(item.production_line_id)) && (!item.production_line_id || await canUseLine(context, item.plant_id, item.production_line_id))) visible.push(item);
   const ids = visible.map((item) => item.id);
   const { data: events, error: eventError } = ids.length ? await admin.from('print_manifest_events').select('*').eq('company_id', context.companyId).in('manifest_id', ids).order('event_time', { ascending: true }) : { data: [], error: null };
   if (eventError) return NextResponse.json({ error: 'Unable to load print audit history' }, { status: 500 });
@@ -22,7 +24,7 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'print.execute')) return NextResponse.json({ error: 'Your role cannot create print jobs.' }, { status: 403 });
   let body: any;
@@ -32,6 +34,7 @@ export async function POST(req: Request) {
   const requestId = String(body?.request_id || '').trim();
   const plantId = body?.plant_id ? String(body.plant_id) : null;
   const productionLineId = body?.production_line_id ? String(body.production_line_id) : null;
+  const role = getCurrentUserRole(context);
   const templateKey = String(body?.template_key || 'standard-unit').trim().slice(0, 80);
   const checksum = body?.checksum_sha256 == null ? null : String(body.checksum_sha256);
   const skuCode = body?.sku_code ? String(body.sku_code).trim().toUpperCase() : null;
@@ -42,6 +45,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'A supported format and valid item_count are required' }, { status: 400 });
   }
   if ((skuCode || productBatch || packagingLevel || generationBatchIds.length) && (!skuCode || !productBatch || !['unit','box','carton','pallet'].includes(packagingLevel || '') || !generationBatchIds.length)) return NextResponse.json({ error: 'SKU, batch, packaging level and resolved generation batches are required together' }, { status: 400 });
+  if (role !== 'company_admin' && !productionLineId) return NextResponse.json({ error: 'Select an assigned production line before creating a print job.' }, { status: 400 });
   if (body?.printer_name && (!plantId || !productionLineId)) return NextResponse.json({ error: 'Select a plant and production line before printing' }, { status: 400 });
   if (!await canUsePlant(context, plantId)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
   const admin = getSupabaseAdmin();
@@ -57,11 +61,12 @@ export async function POST(req: Request) {
   const batchId = body?.generation_batch_id ? String(body.generation_batch_id) : null;
   const resolvedBatchIds: string[] = generationBatchIds.length ? generationBatchIds : batchId ? [batchId] : [];
   if (resolvedBatchIds.length) {
-    let batchQuery = admin.from('code_generation_batches').select('id,sku_code_snapshot,product_batch_snapshot,generation_family').eq('company_id', context.companyId).in('id', resolvedBatchIds);
+    let batchQuery = admin.from('code_generation_batches').select('id,plant_id,production_line_id,sku_code_snapshot,product_batch_snapshot,generation_family').eq('company_id', context.companyId).in('id', resolvedBatchIds);
     if (skuCode) batchQuery = batchQuery.ilike('sku_code_snapshot', skuCode).ilike('product_batch_snapshot', productBatch!);
     const { data: batches, error: batchError } = await batchQuery;
     if (batchError) return NextResponse.json({ error: 'Unable to verify generation batch ownership' }, { status: 500 });
     if ((batches || []).length !== resolvedBatchIds.length) return NextResponse.json({ error: 'Generation batch does not match the selected company, SKU and batch' }, { status: 404 });
+    for (const batch of batches || []) if (!await canAccessGenerationBatch(context, batch)) return NextResponse.json({ error: 'You do not have access to one or more selected generation batches.' }, { status: 403 });
     if (packagingLevel && (batches || []).some((batch: any) => (packagingLevel === 'unit' ? batch.generation_family !== 'UNIT' : batch.generation_family !== 'SSCC'))) return NextResponse.json({ error: 'Generation batch packaging level does not match the selection' }, { status: 400 });
   }
   const references: string[] = Array.isArray(body?.label_references) ? body.label_references.map((value:unknown)=>String(value)) : [];

@@ -305,6 +305,9 @@ export default function SSCCCodeGenerationPage() {
 
     try {
       setLoading(true);
+      let scope: { plant_id?: string | null; line_id?: string | null } = {};
+      try { scope = JSON.parse(window.localStorage.getItem('rxtrace:operational-context') || '{}'); } catch { scope = {}; }
+      if (!scope.plant_id || !scope.line_id) throw new Error('Select an assigned plant and production line in the work area above before generating SSCCs.');
       const requestBody = JSON.stringify({
         unit_sku_master_id: selectedSkuMaster.id,
         units_per_box: form.unitsPerBox,
@@ -316,6 +319,8 @@ export default function SSCCCodeGenerationPage() {
         generate_pallet: form.generatePallet,
         code_type: form.codeType,
         compliance_ack: true,
+        plant_id: scope.plant_id,
+        production_line_id: scope.line_id,
       });
       if (pendingRequest.current?.body !== requestBody) {
         pendingRequest.current = { body: requestBody, key: createIdempotencyKey() };

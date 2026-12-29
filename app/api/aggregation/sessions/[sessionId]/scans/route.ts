@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1ScanContext, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
+import { phase1ScanContext, canUsePlant, canUseLine, canAccessTraceCode, hasPermission, getCurrentUserRole } from '@/lib/phase1/auth';
 
 export const runtime = 'nodejs';
 
@@ -19,20 +19,24 @@ export async function POST(req: Request, route: { params: Promise<{ sessionId: s
   if (sessionError || !session) return NextResponse.json({ error: 'Aggregation session not found' }, { status: 404 });
   if (session.status !== 'open') return NextResponse.json({ error: 'Aggregation session is closed' }, { status: 409 });
   if (!await canUsePlant(context, session.plant_id)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
+  const role = getCurrentUserRole(context);
+  if ((role === 'operator' || role === 'line_supervisor') && !session.production_line_id) return NextResponse.json({ error: 'This session has no production-line assignment. Ask a Plant Manager to review it.' }, { status: 403 });
   if (session.production_line_id && !await canUseLine(context, session.plant_id, session.production_line_id)) return NextResponse.json({ error: 'Production line access denied' }, { status: 403 });
+  if (!await canAccessTraceCode(context, session.parent_code)) return NextResponse.json({ error: 'You do not have access to this parent code.' }, { status: 403 });
   const { data: replay } = await admin.from('aggregation_scan_events').select('*').eq('company_id', context.companyId).eq('session_id', sessionId).eq('idempotency_key', idempotencyKey).maybeSingle();
   if (replay) return NextResponse.json({ item: replay, duplicate_request: true });
   if (session.status === 'paused') return NextResponse.json({ error: 'Aggregation session is paused; resume it before scanning' }, { status: 409 });
   const expectedLevel = session.parent_level === 'box' ? 'unit' : session.parent_level === 'carton' ? 'box' : 'carton';
   const table = expectedLevel === 'unit' ? 'labels_units' : expectedLevel === 'box' ? 'boxes' : 'cartons';
   const codeColumn = expectedLevel === 'unit' ? 'serial' : 'sscc';
-  const childFields = expectedLevel === 'unit' ? 'id,batch,gtin,expiry,sku_id,unit_sku_master_id,box_id' : expectedLevel === 'box' ? 'id,sku_id,unit_sku_master_id,carton_id' : 'id,sku_id,unit_sku_master_id,pallet_id';
+  const childFields = expectedLevel === 'unit' ? 'id,batch,gtin,expiry,sku_id,unit_sku_master_id,box_id,generation_batch_id' : expectedLevel === 'box' ? 'id,sku_id,unit_sku_master_id,carton_id,generation_batch_id' : 'id,sku_id,unit_sku_master_id,pallet_id,generation_batch_id';
   const { data: child, error: childError } = await admin.from(table).select(childFields).eq('company_id', context.companyId).eq(codeColumn, code).maybeSingle();
   const childData = child as any;
   let scanStatus = 'accepted';
   let detail: string | null = null;
   if (body?.packaging_level && body.packaging_level !== expectedLevel) { scanStatus = 'wrong_level'; detail = 'Scanned packaging level does not match the session'; }
   else if (childError || !child) { scanStatus = 'invalid'; detail = 'Code not found for this company'; }
+  else if (!await canAccessTraceCode(context, code)) return NextResponse.json({ error: 'You do not have access to this code.' }, { status: 403 });
   else if ((expectedLevel === 'unit' && childData?.box_id) || (expectedLevel === 'box' && childData?.carton_id) || (expectedLevel === 'carton' && childData?.pallet_id)) { scanStatus = 'already_aggregated'; detail = 'Scanned item is already assigned to a parent container'; }
   else if (session.expected_sku_code || session.expected_batch || childData?.unit_sku_master_id) {
     const parentTable = session.parent_level === 'box' ? 'boxes' : session.parent_level === 'carton' ? 'cartons' : 'pallets';

@@ -7,6 +7,7 @@ import type { LucideIcon } from 'lucide-react';
 import { TOTAL_SSCC_KPI_LABEL } from '@/lib/dashboard/overviewMetrics';
 
 type OverviewResponse = {
+  role: string;
   company_id: string;
   company_name: string | null;
   subscription: {
@@ -236,6 +237,10 @@ export default function DashboardPage() {
       <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
         {loading || !overview ? (
           <SectionSkeleton rows={4} />
+        ) : overview.role !== 'company_admin' ? (
+          <div className="rounded-xl border border-teal-100 bg-teal-50 px-4 py-4 text-sm text-teal-900">
+            This dashboard shows generated labels and scan sessions from your assigned production lines. Company subscription and seat details are managed by a Company Admin.
+          </div>
         ) : (
           <div className="space-y-4">
             <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
@@ -294,9 +299,9 @@ export default function DashboardPage() {
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-6">
         <KpiCard title="Total SKUs" value={fmtNum(overview?.kpis.total_skus)} icon={QrCode} href="/dashboard/sku" loading={loading} />
-        <KpiCard title="Total Handsets" value={fmtNum(overview?.kpis.total_handsets)} icon={Smartphone} loading={loading} />
+        {overview?.role === 'company_admin' ? <KpiCard title="Total Handsets" value={fmtNum(overview?.kpis.total_handsets)} icon={Smartphone} loading={loading} /> : null}
         <KpiCard title="Total Scans" value={fmtNum(overview?.kpis.total_scans)} icon={Activity} href="/dashboard/scans" loading={loading} />
-        <KpiCard title="Total Seats" value={fmtNum(overview?.kpis.total_seats)} icon={Users} href="/dashboard/seats" loading={loading} />
+        {overview?.role === 'company_admin' ? <KpiCard title="Total Seats" value={fmtNum(overview?.kpis.total_seats)} icon={Users} href="/dashboard/seats" loading={loading} /> : null}
         <KpiCard title="Total Labels Generated" value={fmtNum(overview?.kpis.total_labels_generated)} icon={QrCode} loading={loading} />
         <KpiCard title={TOTAL_SSCC_KPI_LABEL} value={fmtNum(overview?.kpis.total_sscc_generated)} icon={Boxes} loading={loading} />
       </div>

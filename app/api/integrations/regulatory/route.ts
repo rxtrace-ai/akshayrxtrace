@@ -40,7 +40,7 @@ export async function PUT(req: Request) {
   let credentialCiphertext: string | undefined;
   if (body?.credential) {
     try { credentialCiphertext = encryptIntegrationSecret(String(body.credential)); }
-    catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : 'Credential encryption failed' }, { status: 503 }); }
+    catch { return NextResponse.json({ error: 'Unable to save integration settings right now.' }, { status: 503 }); }
   }
   const admin = getSupabaseAdmin();
   const configuration = {

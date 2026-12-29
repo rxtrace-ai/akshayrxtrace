@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { supabaseServer } from "@/lib/supabase/server";
 import { resolveCompanyForUser } from "@/lib/company/resolve";
+import OperationalContextBar from '@/components/layout/OperationalContextBar';
 
 export default async function DashboardLayout({
   children,
@@ -35,6 +36,7 @@ export default async function DashboardLayout({
       <Sidebar />
       <div className="flex flex-col flex-1">
         <Header />
+        <OperationalContextBar />
         <main className="flex-1 overflow-y-auto bg-[#F3F8F8] p-6">{children}</main>
       </div>
     </div>

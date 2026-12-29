@@ -234,6 +234,9 @@ export default function UnitCodeGenerationPage() {
     try {
       inFlight.current = true;
       setGenerating(true);
+      let scope: { plant_id?: string | null; line_id?: string | null } = {};
+      try { scope = JSON.parse(window.localStorage.getItem('rxtrace:operational-context') || '{}'); } catch { scope = {}; }
+      if (!retry && (!scope.plant_id || !scope.line_id)) throw new Error('Select an assigned plant and production line in the work area above before generating codes.');
       const input = {
         unit_sku_master_id: selected?.id || '',
         quantity,
@@ -241,6 +244,8 @@ export default function UnitCodeGenerationPage() {
         compliance_profile: complianceProfile,
         product_registration: productRegistration.trim() || null,
         compliance_ack: true,
+        plant_id: scope.plant_id || null,
+        production_line_id: scope.line_id || null,
       };
       const attempt = retry
         ? pendingRequest.current || readUnitGenerationAttempt(window.localStorage)

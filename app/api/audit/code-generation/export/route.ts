@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { supabaseServer } from "@/lib/supabase/server";
-import { resolveCompanyForUser } from "@/lib/company/resolve";
+import { canAccessGenerationBatch, getAccessiblePlantLineIds, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -33,22 +32,11 @@ function escapeSpreadsheetText(value: unknown) {
 }
 
 export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role cannot export generation history.' }, { status: 403 });
   const supabase = getSupabaseAdmin();
-  const {
-    data: { user },
-    error: authError,
-  } = await (await supabaseServer()).auth.getUser();
-
-  if (!user || authError) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  const resolved = await resolveCompanyForUser(supabase, user.id, "id");
-  if (!resolved?.companyId) {
-    return NextResponse.json({ error: "Company not found" }, { status: 404 });
-  }
-
-  const companyId = resolved.companyId;
+  const companyId = context.companyId;
   const { searchParams } = new URL(req.url);
   const batchId = String(searchParams.get("batch_id") || "").trim();
 
@@ -66,6 +54,7 @@ export async function GET(req: Request) {
     if (!batch) {
       return NextResponse.json({ error: "Batch not found" }, { status: 404 });
     }
+    if (!await canAccessGenerationBatch(context, batch)) return NextResponse.json({ error: 'You do not have access to this generation batch.' }, { status: 403 });
 
     if (batch.generation_family === "UNIT") {
       const { data: items, error } = await supabase
@@ -76,7 +65,7 @@ export async function GET(req: Request) {
         .order("created_at", { ascending: true });
 
       if (error) {
-        return NextResponse.json({ error: error.message }, { status: 500 });
+        return NextResponse.json({ error: 'Unable to load generation export data right now.' }, { status: 500 });
       }
 
       const csv = [
@@ -173,6 +162,11 @@ export async function GET(req: Request) {
     .select("*")
     .eq("company_id", companyId)
     .order("created_at", { ascending: false });
+  if (getCurrentUserRole(context) !== 'company_admin') {
+    const accessible = await getAccessiblePlantLineIds(context);
+    if (!accessible.lineIds.length) return new Response('Batch No,Date,Source,SKU Code,GTIN,Product Batch,Code Family,Code Mode,Symbol Type,Requested Qty,Generated Qty,Failed Qty,Status', { headers: { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=code_generation_batches.csv' } });
+    query = query.in('production_line_id', accessible.lineIds);
+  }
 
   const generationFamily = String(searchParams.get("generation_family") || "").trim();
   const status = String(searchParams.get("status") || "").trim();
@@ -215,7 +209,7 @@ export async function GET(req: Request) {
 
   const { data, error } = await query;
   if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: 'Unable to export generation history right now.' }, { status: 500 });
   }
 
   const csv = [

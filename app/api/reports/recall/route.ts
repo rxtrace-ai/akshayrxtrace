@@ -2,14 +2,17 @@ import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
 import { writeAuditLog } from "@/lib/audit";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { supabaseServer } from "@/lib/supabase/server";
 import { sanitizeFilterToken } from "@/lib/api/filter";
+import { getAccessibleTraceCodes, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   const supabase = getSupabaseAdmin();
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'export.reports')) return apiJson({ error: 'Your role cannot export recall reports.' }, { status: 403 });
   const { searchParams } = new URL(req.url);
 
   const batch = searchParams.get("batch");
@@ -17,31 +20,8 @@ export async function GET(req: Request) {
   const gtin = searchParams.get("gtin");
   const pallet = searchParams.get("pallet"); // SSCC
 
-  const {
-    data: { user },
-    error: authError,
-  } = await (await supabaseServer()).auth.getUser();
-
-  if (!user || authError) {
-    return apiJson({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  const { data: company, error: companyError } = await supabase
-    .from("companies")
-    .select("id")
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  if (companyError) {
-    return apiJson({ error: companyError.message }, { status: 500 });
-  }
-
-  if (!company?.id) {
-    return apiJson({ error: "Company not found" }, { status: 404 });
-  }
-
-  const companyId = company.id as string;
-  const actor = user.email || user.id;
+  const companyId = context.companyId;
+  const actor = context.userId;
   const auditBase = {
     companyId,
     actor,
@@ -65,6 +45,8 @@ export async function GET(req: Request) {
       { status: 400 }
     );
   }
+  const accessibleCodes = getCurrentUserRole(context) === 'company_admin' ? null : await getAccessibleTraceCodes(context);
+  if (accessibleCodes && pallet && !accessibleCodes.has(pallet)) return apiJson({ error: 'You do not have access to this pallet.' }, { status: 404 });
 
   /* =====================================================
      STEP 1: FIND AFFECTED UNITS
@@ -134,7 +116,7 @@ export async function GET(req: Request) {
         // do not fail response because auditing failed
       }
       return apiJson(
-        { error: error.message },
+        { error: 'Unable to create the recall report right now.' },
         { status: 500 }
       );
     }
@@ -152,6 +134,7 @@ export async function GET(req: Request) {
     // Priority 1 fix: Use serial instead of unit_code (column name fix)
     const unitSerial = sanitizeFilterToken(unit.serial, 120);
     if (!unitSerial) continue;
+    if (accessibleCodes && !accessibleCodes.has(unitSerial)) continue;
 
     const [asChild, asParent] = await Promise.all([
       supabase

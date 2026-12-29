@@ -1,11 +1,14 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 import { filterAcceptedUnitLabels, validatePrintSelection, validateGeneratedLabel } from '@/lib/printCenter/selection';
 
 export async function GET(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'print.execute') && !hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role can view information but cannot print labels.' }, { status: 403 });
+  const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
+  const canAccessBatch = async (batch: { plant_id?: string | null; production_line_id?: string | null }) => role === 'company_admin' || Boolean(batch.plant_id && batch.production_line_id && await canUseLine(context, batch.plant_id, batch.production_line_id));
   const url = new URL(req.url);
   const serial = url.searchParams.get('serial')?.trim();
   const generationBatchId = url.searchParams.get('generation_batch_id')?.trim();
@@ -23,10 +26,11 @@ export async function GET(req: Request) {
     if (masterError) return NextResponse.json({ error: 'Unable to verify SKU and batch selection' }, { status: 500 });
     if ((!sku && !masters?.length) || !masters?.length) return NextResponse.json({ error: 'Selected batch does not belong to this SKU' }, { status: 400 });
     const { data: generations, error: generationError } = await admin.from('code_generation_batches')
-      .select('id,generation_family,symbol_type,sku_code_snapshot,product_batch_snapshot')
+      .select('id,generation_family,symbol_type,sku_code_snapshot,product_batch_snapshot,plant_id,production_line_id')
       .eq('company_id', context.companyId).ilike('sku_code_snapshot', skuCode).ilike('product_batch_snapshot', productBatch);
     if (generationError) return NextResponse.json({ error: 'Unable to resolve selected print batch' }, { status: 500 });
-    const acceptedGenerations = (generations || []).filter((row: any) => level === 'unit' ? row.generation_family === 'UNIT' : row.generation_family === 'SSCC');
+    const acceptedGenerations = [];
+    for (const row of generations || []) if ((level === 'unit' ? row.generation_family === 'UNIT' : row.generation_family === 'SSCC') && await canAccessBatch(row)) acceptedGenerations.push(row);
     const ids = acceptedGenerations.map((row: any) => row.id).filter((id: string) => !generationBatchId || id === generationBatchId);
     if (generationBatchId && !ids.length) return NextResponse.json({ error: 'Generated batch does not match the selected SKU, batch, and packaging level' }, { status: 400 });
     if (!ids.length) return NextResponse.json({ error: `No printable ${level} labels exist for this SKU and batch`, available_quantity: 0 }, { status: 404 });
@@ -69,6 +73,10 @@ export async function GET(req: Request) {
   }
   if (generationBatchId) {
     if (!['unit', 'box', 'carton', 'pallet'].includes(level)) return NextResponse.json({ error: 'Invalid packaging level' }, { status: 400 });
+    const { data: generationBatch, error: generationBatchError } = await getSupabaseAdmin().from('code_generation_batches').select('id,plant_id,production_line_id').eq('company_id', context.companyId).eq('id', generationBatchId).maybeSingle();
+    if (generationBatchError) return NextResponse.json({ error: 'Unable to verify print batch access' }, { status: 500 });
+    if (!generationBatch) return NextResponse.json({ error: 'Generated batch not found in this company' }, { status: 404 });
+    if (!await canAccessBatch(generationBatch)) return NextResponse.json({ error: 'You do not have access to this print batch.' }, { status: 403 });
     const table = level === 'unit' ? 'labels_units' : level === 'box' ? 'boxes' : `${level}s`;
     const columns = level === 'unit' ? 'id,serial,payload,gtin,batch,expiry,generation_batch_id' : 'id,sscc,sscc_with_ai,generation_batch_id';
     const items: any[] = [];
@@ -96,12 +104,20 @@ export async function GET(req: Request) {
     const { data: record, error: recordError } = await admin.from(table).select('id,sscc,sscc_with_ai,meta,generation_batch_id').eq('company_id',context.companyId).eq('sscc',serial).maybeSingle();
     if (recordError) return NextResponse.json({ error:'Unable to load SSCC label' },{status:500});
     if (!record) return NextResponse.json({ error:'SSCC not found in this company' },{status:404});
+    if (record.generation_batch_id) {
+      const { data: batch } = await admin.from('code_generation_batches').select('plant_id,production_line_id').eq('company_id', context.companyId).eq('id', record.generation_batch_id).maybeSingle();
+      if (!batch || !await canAccessBatch(batch)) return NextResponse.json({ error: 'You do not have access to this label.' }, { status: 403 });
+    }
     const {data:generation}=record.generation_batch_id ? await admin.from('code_generation_batches').select('sku_code_snapshot,product_batch_snapshot,gtin_snapshot').eq('company_id',context.companyId).eq('id',record.generation_batch_id).maybeSingle() : {data:null};
     return NextResponse.json({ item:{ id:record.id, serial:record.sscc, payload:record.sscc_with_ai || `(00)${record.sscc}`, sku_code:generation?.sku_code_snapshot || null, gtin:record.meta?.gtin || generation?.gtin_snapshot || null, batch:record.meta?.batch || generation?.product_batch_snapshot || null, expiry:record.meta?.expiry || null, packaging_quantity:Number(record.meta?.quantity || 0), generation_batch_id:record.generation_batch_id, packaging_level:level, code_type:'GS1_128' } });
   }
   const { data: label, error } = await admin.from('labels_units').select('id,serial,payload,gtin,batch,expiry,generation_batch_id').eq('company_id', context.companyId).eq('serial', serial).maybeSingle();
   if (error) return NextResponse.json({ error: 'Unable to load label' }, { status: 500 });
   if (!label) return NextResponse.json({ error: 'Unit serial not found in this company' }, { status: 404 });
+  if (label.generation_batch_id) {
+    const { data: batch } = await admin.from('code_generation_batches').select('plant_id,production_line_id').eq('company_id', context.companyId).eq('id', label.generation_batch_id).maybeSingle();
+    if (!batch || !await canAccessBatch(batch)) return NextResponse.json({ error: 'You do not have access to this label.' }, { status: 403 });
+  }
   let generation: any = null;
   if (label.generation_batch_id) {
     const {data:metadata}=await admin.from('code_generation_batches').select('sku_code_snapshot,product_batch_snapshot').eq('company_id',context.companyId).eq('id',label.generation_batch_id).maybeSingle();

@@ -2,8 +2,8 @@ import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
 import PDFDocument from "pdfkit";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { supabaseServer } from "@/lib/supabase/server";
 import { sanitizeFilterToken } from "@/lib/api/filter";
+import { canAccessTraceCode, canUseLine, canUsePlant, getAccessibleTraceCodes, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -32,35 +32,15 @@ function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
 }
 
 export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
   const supabase = getSupabaseAdmin();
   const { searchParams } = new URL(req.url);
 
   const type = searchParams.get("type"); // audit | trace
-
-  const {
-    data: { user },
-    error: authError,
-  } = await (await supabaseServer()).auth.getUser();
-
-  if (!user || authError) {
-    return apiJson({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  const { data: company, error: companyError } = await supabase
-    .from("companies")
-    .select("id")
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  if (companyError) {
-    return apiJson({ error: companyError.message }, { status: 500 });
-  }
-
-  if (!company?.id) {
-    return apiJson({ error: "Company not found" }, { status: 404 });
-  }
-
-  const companyId = company.id as string;
+  if (type === 'audit' && !hasPermission(context, 'audit.view')) return apiJson({ error: 'Your role cannot export audit history.' }, { status: 403 });
+  if (type === 'trace' && !hasPermission(context, 'export.reports')) return apiJson({ error: 'Your role cannot export traceability reports.' }, { status: 403 });
+  const companyId = context.companyId;
 
   /* ======================================================
      1️⃣ AUDIT LOG EXPORT (CSV)
@@ -84,11 +64,20 @@ export async function GET(req: Request) {
     if (searchParams.get("to"))
       query = query.lte("created_at", searchParams.get("to"));
 
-    const { data } = await query;
+    const { data } = await query.limit(5000);
+    let auditRows = data || [];
+    if (getCurrentUserRole(context) !== 'company_admin') {
+      auditRows = [];
+      for (const row of data || []) {
+        const plantId = row.metadata?.plant_id || row.metadata?.plantId || null;
+        const lineId = row.metadata?.production_line_id || row.metadata?.productionLineId || null;
+        if (plantId && await canUsePlant(context, String(plantId)) && (!lineId || await canUseLine(context, String(plantId), String(lineId)))) auditRows.push(row);
+      }
+    }
 
     const csv = [
       "Date,Actor,Action,Status,Integration,Total,Imported,Duplicates,Invalid,Skipped,Issue Count,Issue Details",
-      ...(data || []).map((r) => {
+      ...auditRows.map((r) => {
         const validation = r.metadata?.validation_result || {};
         const issues = Array.isArray(r.metadata?.issue_rows) ? r.metadata.issue_rows : [];
         return [
@@ -129,6 +118,7 @@ export async function GET(req: Request) {
         { status: 400 }
       );
     }
+    if (!await canAccessTraceCode(context, code)) return apiJson({ error: 'You do not have access to this traceability record.' }, { status: 404 });
 
     const [parentRowsResult, childRowsResult] = await Promise.all([
       supabase
@@ -143,7 +133,11 @@ export async function GET(req: Request) {
         .eq("child_code", code),
     ]);
 
-    const rows = [...(parentRowsResult.data || []), ...(childRowsResult.data || [])];
+    let rows = [...(parentRowsResult.data || []), ...(childRowsResult.data || [])];
+    if (getCurrentUserRole(context) !== 'company_admin') {
+      const accessibleCodes = await getAccessibleTraceCodes(context);
+      rows = rows.filter((row) => accessibleCodes.has(String(row.parent_code)) && accessibleCodes.has(String(row.child_code)));
+    }
 
     /* ---------- CSV ---------- */
     if (format === "csv") {

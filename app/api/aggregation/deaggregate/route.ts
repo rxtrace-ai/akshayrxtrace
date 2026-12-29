@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1ScanContext, hasPermission } from '@/lib/phase1/auth';
+import { canUseLine, hasPermission, phase1ScanContext } from '@/lib/phase1/auth';
 
 export const runtime = 'nodejs';
 
@@ -17,14 +17,16 @@ export async function POST(req: Request) {
   const children = Array.isArray(body?.child_codes) ? body.child_codes.map((value: unknown) => String(value).trim()) : [];
   const reason = String(body?.reason || '').trim();
   const requestId = String(body?.request_id || req.headers.get('idempotency-key') || '').trim();
+  const plantId = String(body?.plant_id || ''), lineId = String(body?.production_line_id || '');
   if (!(level in levelMap) || !parent || !requestId || requestId.length > 160 || !reason || reason.length > 500 ||
-      !children.length || children.length > 1000 || children.some((value: string) => !value) || new Set(children).size !== children.length) {
-    return NextResponse.json({ error: 'A valid parent level, parent code, unique child codes, reason, and request ID are required' }, { status: 400 });
+      !plantId || !lineId || !children.length || children.length > 1000 || children.some((value: string) => !value) || new Set(children).size !== children.length) {
+    return NextResponse.json({ error: 'A valid parent level, parent code, unique child codes, reason, plant, production line, and request ID are required' }, { status: 400 });
   }
+  if (!await canUseLine(context, plantId, lineId)) return NextResponse.json({ error: 'You do not have access to this production line.' }, { status: 403 });
   const { data, error } = await getSupabaseAdmin().rpc('phase1_aggregate_with_event', {
     p_company_id: context.companyId, p_level: levelMap[level], p_parent_code: parent,
     p_child_codes: children, p_action: 'DELETE', p_reason: reason, p_request_id: requestId,
-    p_actor_id: context.userId, p_device_id: context.handsetId || null, p_plant_id: null,
+    p_actor_id: context.userId, p_device_id: context.handsetId || null, p_plant_id: plantId,
     p_event_time: new Date().toISOString(),
   });
   if (error) {
@@ -34,5 +36,7 @@ export async function POST(req: Request) {
     if (error.message.includes('ALREADY_AGGREGATED')) return NextResponse.json({ error: 'One or more children are no longer linked to this parent' }, { status: 409 });
     return NextResponse.json({ error: 'Correction could not be recorded' }, { status: 500 });
   }
+  await getSupabaseAdmin().from('traceability_events').update({ production_line_id: lineId })
+    .eq('company_id', context.companyId).eq('event_type', 'aggregation').eq('request_id', requestId);
   return NextResponse.json({ success: true, duplicate: Boolean((data as any)?.duplicate), removed_count: Number((data as any)?.child_count || 0), parent_code: parent });
 }

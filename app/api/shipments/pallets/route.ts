@@ -1,13 +1,33 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 
-export async function GET() {
-  const { context, response } = await phase1Context();
+export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'shipment.create')) return NextResponse.json({ success: false, errors: ['Your role cannot view shipment pallets.'] }, { status: 403 });
   const admin = getSupabaseAdmin();
-  const { data: pallets, error } = await admin.from('pallets').select('id,sscc,sku_id,created_at').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500);
+  const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
+  let allowedPalletCodes: Set<string> | null = null;
+  if (role !== 'company_admin') {
+    allowedPalletCodes = new Set<string>();
+    for (let offset = 0; ; offset += 1000) {
+      const { data: events, error: eventError } = await admin.from('traceability_events').select('payload,production_line_id')
+        .eq('company_id', context.companyId).eq('event_type', 'aggregation').order('event_time', { ascending: false }).range(offset, offset + 999);
+      if (eventError) return NextResponse.json({ success: false, errors: ['Unable to verify pallet production-line assignments'] }, { status: 500 });
+      for (const event of events || []) {
+        const payload = event.payload as Record<string, unknown> | null;
+        const plantId = typeof payload?.['rxtrace:plantId'] === 'string' ? String(payload['rxtrace:plantId']) : '';
+        const lineId = event.production_line_id ? String(event.production_line_id) : '';
+        const parentCode = typeof payload?.['rxtrace:parentCode'] === 'string' ? String(payload['rxtrace:parentCode']) : '';
+        if (parentCode && plantId && lineId && await canUseLine(context, plantId, lineId)) allowedPalletCodes.add(parentCode);
+      }
+      if (!events || events.length < 1000) break;
+    }
+  }
+  const { data: allPallets, error } = await admin.from('pallets').select('id,sscc,sku_id,created_at').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500);
   if (error) return NextResponse.json({ success: false, errors: ['Unable to load pallets'] }, { status: 500 });
+  const pallets = role === 'company_admin' ? allPallets || [] : (allPallets || []).filter((pallet: any) => allowedPalletCodes?.has(String(pallet.sscc)));
   const ids = (pallets || []).map((pallet: any) => pallet.id);
   const { data: assigned, error: assignedError } = ids.length
     ? await admin.from('shipment_pallets').select('pallet_id').eq('company_id', context.companyId).in('pallet_id', ids).is('released_at', null)

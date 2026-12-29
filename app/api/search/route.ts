@@ -1,8 +1,8 @@
 import { Pool } from "pg";
 import { parseGS1 } from "@/lib/parseGS1";
-import { resolveCompanyIdFromRequest } from "@/lib/company/resolve";
 import { fail, ok } from "@/lib/api/response";
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { canAccessTraceCode, hasPermission, phase1Context } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -399,10 +399,10 @@ FROM matched m;
 
 export async function GET(req: Request) {
   try {
-    const authCompanyId = await resolveCompanyIdFromRequest(req);
-    if (!authCompanyId) {
-      return fail("UNAUTHORIZED", "Unauthorized", 401);
-    }
+    const { context, response } = await phase1Context(false, req);
+    if (!context) return response!;
+    if (!hasPermission(context, 'sku.view')) return fail("FORBIDDEN", "Your role cannot view traceability records.", 403);
+    const authCompanyId = context.companyId;
 
     const { searchParams } = new URL(req.url);
     const code = searchParams.get("code")?.trim();
@@ -429,6 +429,10 @@ export async function GET(req: Request) {
     }
 
     const identifiers = extractIdentifiers(code);
+    const permitted = [identifiers.sscc, identifiers.serial, identifiers.raw].filter((value): value is string => Boolean(value));
+    let allowed = false;
+    for (const identifier of permitted) if (await canAccessTraceCode(context, identifier)) { allowed = true; break; }
+    if (!allowed) return fail("FORBIDDEN", "You do not have access to this production line or code.", 403);
 
     const result = await pool.query<TraceabilityRow>(TRACEABILITY_QUERY, [
       identifiers.raw,

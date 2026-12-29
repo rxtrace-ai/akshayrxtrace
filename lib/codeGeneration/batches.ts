@@ -9,6 +9,8 @@ type BatchCodeMode = "GS1" | "PIC" | null;
 
 export type CreateCodeGenerationBatchParams = {
   companyId: string;
+  plantId?: string | null;
+  productionLineId?: string | null;
   generationFamily: BatchFamily;
   source?: BatchSource;
   unitSkuMasterId?: string | null;
@@ -69,6 +71,8 @@ export async function createCodeGenerationBatch(params: CreateCodeGenerationBatc
 
   const payload = {
     company_id: params.companyId,
+    plant_id: params.plantId ?? null,
+    production_line_id: params.productionLineId ?? null,
     batch_no: createGenerationBatchNo(params.generationFamily),
     generation_family: params.generationFamily,
     source: params.source || "MANUAL",

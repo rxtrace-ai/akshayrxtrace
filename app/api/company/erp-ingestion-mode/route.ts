@@ -1,20 +1,22 @@
 import { apiJson } from '@/lib/api/response';
-import { requireOwnerContext } from '@/lib/billing/userSubscriptionAuth';
 import { writeAuditLog } from '@/lib/audit';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 
 const ALLOWED_MODES = new Set(['unit', 'sscc', 'both']);
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
-  const owner = await requireOwnerContext();
-  if (!owner.ok) return owner.response;
+export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'regulatory.manage')) return permissionError('FORBIDDEN', 'Only a Company Admin can manage integration settings.', 403, req);
 
-  const { data, error } = await owner.supabase
+  const { data, error } = await getSupabaseAdmin()
     .from('companies')
     .select('erp_ingestion_mode')
-    .eq('id', owner.companyId)
+    .eq('id', context.companyId)
     .maybeSingle();
 
   if (error) {
@@ -30,8 +32,10 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
-  const owner = await requireOwnerContext();
-  if (!owner.ok) return owner.response;
+  const { context, response } = await phase1Context(false, req);
+  if (!context) return response!;
+  if (!hasPermission(context, 'regulatory.manage')) return permissionError('FORBIDDEN', 'Only a Company Admin can manage integration settings.', 403, req);
+  const admin = getSupabaseAdmin();
 
   const body = await req.json().catch(() => ({}));
   const requestedMode = typeof body?.ingestion_mode === 'string' ? body.ingestion_mode.trim().toLowerCase() : '';
@@ -43,10 +47,10 @@ export async function POST(req: Request) {
     );
   }
 
-  const { data: current, error: readError } = await owner.supabase
+  const { data: current, error: readError } = await admin
     .from('companies')
     .select('erp_ingestion_mode')
-    .eq('id', owner.companyId)
+    .eq('id', context.companyId)
     .maybeSingle();
 
   if (readError) {
@@ -58,10 +62,10 @@ export async function POST(req: Request) {
 
   const previousMode = current?.erp_ingestion_mode ?? null;
 
-  const { error: updateError } = await owner.supabase
+  const { error: updateError } = await admin
     .from('companies')
     .update({ erp_ingestion_mode: requestedMode })
-    .eq('id', owner.companyId);
+    .eq('id', context.companyId);
 
   if (updateError) {
     return apiJson(
@@ -72,8 +76,8 @@ export async function POST(req: Request) {
 
   try {
     await writeAuditLog({
-      companyId: owner.companyId,
-      actor: owner.userId,
+      companyId: context.companyId,
+      actor: context.userId,
       action: 'ERP_INGESTION_MODE_UPDATED',
       status: 'success',
       integrationSystem: 'ERP',

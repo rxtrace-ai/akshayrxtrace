@@ -1,8 +1,8 @@
 import { NextResponse  } from 'next/server';
 import { apiJson } from '@/lib/api/response';
-import { supabaseServer } from "@/lib/supabase/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { validateUnitSkuMasterInput } from "@/lib/unitSkuMaster";
+import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,25 +18,11 @@ function normalizeText(value: unknown) {
   return v.length ? v : null;
 }
 
-async function requireCompanyId() {
-  const { data: { user } } = await (await supabaseServer()).auth.getUser();
-  if (!user) {
-    return { error: apiJson({ error: "Unauthorized" }, { status: 401 }) };
-  }
-
-  const supabaseAdmin = getSupabaseAdmin();
-
-  const { data: company, error } = await supabaseAdmin
-    .from("companies")
-    .select("id")
-    .eq("user_id", user.id)
-    .single();
-
-  if (error || !company?.id) {
-    return { error: apiJson({ error: "Company profile not found" }, { status: 400 }) };
-  }
-
-  return { companyId: company.id, userId: user.id };
+async function requireCompanyId(permission: 'sku.view' | 'sku.manage') {
+  const { context, response } = await phase1Context();
+  if (!context) return { error: response! };
+  if (!hasPermission(context, permission)) return { error: permissionError('FORBIDDEN', permission === 'sku.view' ? 'Your role cannot view product records.' : 'Only a Company Admin can manage product records.', 403) };
+  return { companyId: context.companyId, userId: context.userId };
 }
 
 function applyNullableMatch<T extends { eq: Function; is: Function }>(
@@ -48,7 +34,7 @@ function applyNullableMatch<T extends { eq: Function; is: Function }>(
 }
 
 export async function GET(req: Request) {
-  const auth = await requireCompanyId();
+  const auth = await requireCompanyId('sku.view');
   if ("error" in auth) return auth.error;
 
   const supabaseAdmin = getSupabaseAdmin();
@@ -70,7 +56,7 @@ export async function GET(req: Request) {
     const { data, error } = await query;
 
     if (error) {
-      return apiJson({ error: error.message }, { status: 400 });
+      return apiJson({ error: 'Unable to load products right now.' }, { status: 500 });
     }
 
     const rows = data ?? [];
@@ -95,14 +81,14 @@ export async function GET(req: Request) {
     .order("created_at", { ascending: false });
 
   if (error) {
-    return apiJson({ error: error.message }, { status: 400 });
+    return apiJson({ error: 'Unable to save product details right now.' }, { status: 500 });
   }
 
   return apiJson({ company_id: auth.companyId, skus: data ?? [] });
 }
 
 export async function POST(req: Request) {
-  const auth = await requireCompanyId();
+  const auth = await requireCompanyId('sku.manage');
   if ("error" in auth) return auth.error;
 
   const supabaseAdmin = getSupabaseAdmin();
@@ -132,7 +118,7 @@ export async function POST(req: Request) {
     const duplicate = await duplicateQuery.maybeSingle();
 
     if (duplicate.error) {
-      return apiJson({ error: duplicate.error.message }, { status: 400 });
+      return apiJson({ error: 'Unable to check product duplicates right now.' }, { status: 500 });
     }
 
     if (duplicate.data?.id) {
@@ -206,7 +192,7 @@ export async function POST(req: Request) {
     .single();
 
   if (error) {
-    return apiJson({ error: error.message }, { status: 400 });
+    return apiJson({ error: error.code === '23505' ? 'That product code is already in use.' : 'Unable to save product details right now.' }, { status: error.code === '23505' ? 409 : 500 });
   }
 
   return apiJson({ sku: inserted });

@@ -3,12 +3,11 @@ import { confirmedRejection } from '@/lib/erp/unitInsert';
 import { generationOperation } from '@/lib/codeGeneration/operation';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { supabaseServer } from '@/lib/supabase/server';
 import { buildUniversalGs1 } from '@/lib/gs1/universal';
 import { KENYA_DEFAULT_PROFILE, validateKenyaBatch } from '@/lib/compliance/kenya';
 import { resolveCodeMode } from '@/lib/codeMode';
 import { buildPicUnitPayload } from '@/lib/picPayload';
-import { resolveCompanyIdFromRequest } from '@/lib/company/resolve';
+import { phase1Context } from '@/lib/phase1/auth';
 import { enforceEntitlement } from '@/lib/entitlement/enforce';
 import { UsageType } from '@/lib/entitlement/usageTypes';
 import { generateUnitSerial } from '@/lib/serial/unitSerial';
@@ -109,23 +108,11 @@ async function maybeStoreSuccessfulReplay(params: {
 async function generate(req: Request) {
   let batchLog: { id: string; batchNo: string } | null = null;
   try {
+    const { context, response: authResponse } = await phase1Context(false, req);
+    if (!context) return authResponse!;
     const supabase = getSupabaseAdmin();
-    const server = await supabaseServer();
-    const {
-      data: { user },
-      error: authError,
-    } = await server.auth.getUser();
-
-    if (authError || !user) {
-      const response = errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
-      return NextResponse.json(response.payload, { status: response.status });
-    }
-
-    const authCompanyId = await resolveCompanyIdFromRequest(req);
-    if (!authCompanyId) {
-      const response = errorResponse('UNAUTHORIZED', 'Unauthorized', 401);
-      return NextResponse.json(response.payload, { status: response.status });
-    }
+    const user = { id: context.userId };
+    const authCompanyId = context.companyId;
 
     const body = await req.json();
     const idempotencyKey =
@@ -160,6 +147,8 @@ async function generate(req: Request) {
       compliance_profile,
       product_registration,
     } = body;
+    const operationalPlantId = typeof body?.plant_id === 'string' ? body.plant_id : null;
+    const operationalLineId = typeof body?.production_line_id === 'string' ? body.production_line_id : null;
 
     if (requestedCompanyId && requestedCompanyId !== authCompanyId) {
       const response = errorResponse('FORBIDDEN', 'Forbidden', 403);
@@ -209,7 +198,7 @@ async function generate(req: Request) {
       .maybeSingle();
 
     if (unitMasterError) {
-      const response = errorResponse('VALIDATION_ERROR', unitMasterError.message, 400);
+      const response = errorResponse('UNAVAILABLE', 'Unable to load the selected product batch right now.', 503);
       return NextResponse.json(response.payload, { status: response.status });
     }
 
@@ -306,6 +295,8 @@ async function generate(req: Request) {
 
     batchLog = await createCodeGenerationBatch({
       companyId: authCompanyId,
+      plantId: operationalPlantId,
+      productionLineId: operationalLineId,
       generationFamily: 'UNIT',
       source: 'MANUAL',
       unitSkuMasterId: unit_sku_master_id.trim(),
@@ -510,12 +501,13 @@ async function generate(req: Request) {
         bizStep: 'urn:epcglobal:cbv:bizstep:commissioning', disposition: 'urn:epcglobal:cbv:disp:active',
         epcList: rows.map((row) => gs1DigitalLink(String(gtinForStorage), row.serial)),
         ilmd: { lotNumber: resolvedBatch, itemExpirationDate: resolvedExpiry },
-        'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': null,
+        'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId,
         'rxtrace:operatorId': user.id, 'rxtrace:requestId': requestId,
       };
       const { error: eventError } = await supabase.from('traceability_events').insert({
         company_id: authCompanyId, event_type: 'commissioning', event_time: eventTime,
         business_step: 'urn:epcglobal:cbv:bizstep:commissioning', disposition: 'urn:epcglobal:cbv:disp:active',
+        production_line_id: operationalLineId,
         request_id: requestId, correlation_id: requestId, payload, created_by: user.id,
       });
       if (eventError) {
@@ -577,7 +569,9 @@ async function generate(req: Request) {
         : 500;
     const response = errorResponse(
       err?.code === 'PAST_DUE' || err?.code === 'SUBSCRIPTION_INACTIVE' ? String(err.code) : 'INTERNAL_ERROR',
-      err?.message || 'Unit generation failed',
+      err?.code === 'PAST_DUE' ? 'Your subscription needs attention before code generation can continue.'
+        : err?.code === 'SUBSCRIPTION_INACTIVE' ? 'Code generation is unavailable under the current subscription.'
+          : 'Unit generation could not be completed. Keep the request ID and check its status before retrying.',
       status
     );
     return NextResponse.json(response.payload, { status: response.status });

@@ -46,7 +46,7 @@ export async function POST(req: Request, context: { params: Promise<{ id: string
     .single();
 
   if (error) {
-    return apiJson({ success: false, error: error.message }, { status: 500 });
+    return apiJson({ success: false, error: 'Unable to deactivate this handset right now.' }, { status: 500 });
   }
 
   await insertHandsetLog({

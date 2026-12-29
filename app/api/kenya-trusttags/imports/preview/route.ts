@@ -18,7 +18,7 @@ function parseCsv(text: string) {
 }
 
 export async function POST(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   const access = regulatoryExchangeAccess(context.seatRole, context.isOwner);
   if (!access.canImport) return NextResponse.json({ success: false, error: 'Your role cannot import TrustTags responses.' }, { status: 403 });
@@ -34,9 +34,9 @@ export async function POST(req: Request) {
   if (manifestError || !manifest || manifest.file_type !== 'trusttags_csv') return NextResponse.json({ success: false, error: 'Select a TrustTags CSV export from this company as the source.' }, { status: 404 });
   if (manifest.shipment_id) {
     const { data: shipment } = await admin.from('shipments').select('plant_id,production_line_id').eq('id', manifest.shipment_id).eq('company_id', context.companyId).maybeSingle();
-    if (shipment?.plant_id && !await canUsePlant(context, shipment.plant_id)) return NextResponse.json({ success: false, error: 'You do not have access to this shipment plant.' }, { status: 403 });
+    if ((access.requiresPlant && !shipment?.plant_id) || (shipment?.plant_id && !await canUsePlant(context, shipment.plant_id))) return NextResponse.json({ success: false, error: 'You do not have access to this shipment plant.' }, { status: 403 });
     if (access.isLineSupervisor && (!shipment?.plant_id || !shipment?.production_line_id || !await canUseLine(context, shipment.plant_id, shipment.production_line_id))) return NextResponse.json({ success: false, error: 'You can import responses only for an assigned production line.' }, { status: 403 });
-  } else if (access.isLineSupervisor) return NextResponse.json({ success: false, error: 'You can import responses only for an assigned production line.' }, { status: 403 });
+  } else if (access.requiresPlant) return NextResponse.json({ success: false, error: 'This response export is not tied to an assigned plant.' }, { status: 403 });
   try {
     const text = await file.text();
     const parsed = parseCsv(text);
@@ -90,6 +90,6 @@ export async function POST(req: Request) {
       sourceExportId, sourceFileName: sourceName, checksum: hash(text), requestId });
   } catch (error) {
     console.error('TrustTags reconciliation preview failed', { companyId: context.companyId, userId: context.userId, sourceExportId, error });
-    return NextResponse.json({ success: false, error: error instanceof Error ? error.message : 'Could not preview TrustTags response.' }, { status: 500 });
+    return NextResponse.json({ success: false, error: 'Could not preview the TrustTags response right now.' }, { status: 500 });
   }
 }

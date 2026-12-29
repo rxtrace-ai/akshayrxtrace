@@ -1,23 +1,27 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, phase1ScanContext, canUsePlant, canUseLine, hasPermission, normalizeEnterpriseRole } from '@/lib/phase1/auth';
+import { phase1Context, phase1ScanContext, canUsePlant, canUseLine, canAccessTraceCode, hasPermission, normalizeEnterpriseRole, getCurrentUserRole } from '@/lib/phase1/auth';
 
 export const runtime = 'nodejs';
 
-export async function GET() {
-  const { context, response } = await phase1Context();
+export async function GET(req: Request) {
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'sku.view')) return NextResponse.json({ error: 'Your role cannot view aggregation history.' }, { status: 403 });
   const { data, error } = await getSupabaseAdmin().from('aggregation_sessions').select('*,aggregation_scan_events(*)').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(100);
   if (error) return NextResponse.json({ error: 'Unable to load aggregation sessions' }, { status: 500 });
+  const role = getCurrentUserRole(context);
   const visibleSessions: any[] = [];
-  for (const item of data || []) if (await canUsePlant(context, item.plant_id) && (!item.production_line_id || await canUseLine(context, item.plant_id, item.production_line_id))) visibleSessions.push(item);
-  const { data: imports, error: importsError } = await getSupabaseAdmin().from('traceability_events').select('id,event_time,request_id,payload').eq('company_id', context.companyId).eq('event_type', 'aggregation').order('event_time', { ascending: false }).limit(100);
+  for (const item of data || []) if ((role !== 'operator' && role !== 'line_supervisor' || Boolean(item.production_line_id)) && await canUsePlant(context, item.plant_id) && (!item.production_line_id || await canUseLine(context, item.plant_id, item.production_line_id))) visibleSessions.push(item);
+  const { data: imports, error: importsError } = await getSupabaseAdmin().from('traceability_events').select('id,event_time,request_id,payload,production_line_id').eq('company_id', context.companyId).eq('event_type', 'aggregation').order('event_time', { ascending: false }).limit(100);
   if (importsError) return NextResponse.json({ error: 'Unable to load aggregation history' }, { status: 500 });
   const visibleImports: any[] = [];
   for (const item of imports || []) {
     const plantId = item.payload?.plant_id || item.payload?.plantId || null;
-    if (plantId ? await canUsePlant(context, String(plantId)) : ['company_admin','auditor'].includes(String(normalizeEnterpriseRole(context.seatRole, context.isOwner)))) visibleImports.push(item);
+    const lineId = item.production_line_id || item.payload?.production_line_id || null;
+    if ((role !== 'operator' && role !== 'line_supervisor' || Boolean(lineId)) && (plantId
+      ? await canUsePlant(context, String(plantId)) && (!lineId || await canUseLine(context, String(plantId), String(lineId)))
+      : ['company_admin','auditor'].includes(String(normalizeEnterpriseRole(context.seatRole, context.isOwner))))) visibleImports.push(item);
   }
   return NextResponse.json({ items: visibleSessions, imports: visibleImports });
 }
@@ -43,12 +47,14 @@ export async function POST(req: Request) {
   const { data: replay, error: replayError } = await admin.from('aggregation_sessions').select('*').eq('company_id', context.companyId).eq('offline_session_id', requestId).maybeSingle();
   if (replayError) return NextResponse.json({ error: 'Unable to check session request' }, { status: 500 });
   if (replay) {
+    if (replay.created_by !== context.userId) return NextResponse.json({ error: 'Request ID belongs to another user or handset.' }, { status: 403 });
     if (replay.parent_level !== level || replay.parent_code !== parentCode || (replay.expected_batch || null) !== (body?.expected_batch ? String(body.expected_batch) : null) || (replay.expected_sku_code || null) !== expectedSkuCode || (replay.expected_child_count ?? null) !== (Number.isInteger(body?.expected_child_count) ? body.expected_child_count : null) || (replay.plant_id || null) !== plantId || (replay.production_line_id || null) !== productionLineId) return NextResponse.json({ error: 'Request ID was reused with different session details' }, { status: 409 });
     return NextResponse.json({ item: replay, duplicate: true });
   }
   const table = level === 'box' ? 'boxes' : level === 'carton' ? 'cartons' : 'pallets';
   const { data: parent, error: parentError } = await admin.from(table).select('id').eq('company_id', context.companyId).eq('sscc', parentCode).maybeSingle();
   if (parentError || !parent) return NextResponse.json({ error: 'Parent code not found in this company' }, { status: 404 });
+  if (!await canAccessTraceCode(context, parentCode)) return NextResponse.json({ error: 'You do not have access to this parent code.' }, { status: 403 });
   const { data, error } = await admin.from('aggregation_sessions').insert({
     company_id: context.companyId, plant_id: plantId, production_line_id: productionLineId, parent_level: level, parent_code: parentCode,
     expected_sku_code: expectedSkuCode,
@@ -59,6 +65,7 @@ export async function POST(req: Request) {
   }).select('*').single();
   if (error?.code === '23505') {
     const { data: racedReplay } = await admin.from('aggregation_sessions').select('*').eq('company_id', context.companyId).eq('offline_session_id', requestId).maybeSingle();
+    if (racedReplay && racedReplay.created_by !== context.userId) return NextResponse.json({ error: 'Request ID belongs to another user or handset.' }, { status: 403 });
     if (racedReplay) return NextResponse.json({ item: racedReplay, duplicate: true });
   }
   if (error) return NextResponse.json({ error: 'Unable to create aggregation session' }, { status: 500 });

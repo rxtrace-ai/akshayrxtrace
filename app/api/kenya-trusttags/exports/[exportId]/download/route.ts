@@ -5,8 +5,8 @@ import { regulatoryExchangeAccess } from '@/lib/regulatory/access';
 
 export const runtime = 'nodejs';
 
-export async function GET(_req: Request, { params }: { params: Promise<{ exportId: string }> }) {
-  const { context, response } = await phase1Context();
+export async function GET(req: Request, { params }: { params: Promise<{ exportId: string }> }) {
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   const access = regulatoryExchangeAccess(context.seatRole, context.isOwner);
   if (!access.canDownload) return NextResponse.json({ success: false, error: 'Your role can view exchange history but cannot download files.' }, { status: 403 });
@@ -19,10 +19,10 @@ export async function GET(_req: Request, { params }: { params: Promise<{ exportI
   if (manifestError || !manifest) return NextResponse.json({ success: false, error: 'Export file was not found.' }, { status: 404 });
   if (manifest.shipment_id) {
     const { data: shipment } = await admin.from('shipments').select('id,plant_id,production_line_id').eq('id', manifest.shipment_id).eq('company_id', context.companyId).maybeSingle();
-    if (shipment?.plant_id && !await canUsePlant(context, shipment.plant_id)) return NextResponse.json({ success: false, error: 'You do not have access to this shipment plant.' }, { status: 403 });
+    if ((access.requiresPlant && !shipment?.plant_id) || (shipment?.plant_id && !await canUsePlant(context, shipment.plant_id))) return NextResponse.json({ success: false, error: 'You do not have access to this shipment plant.' }, { status: 403 });
     if (access.isLineSupervisor && (!shipment?.plant_id || !shipment?.production_line_id || !await canUseLine(context, shipment.plant_id, shipment.production_line_id))) return NextResponse.json({ success: false, error: 'You can download only exports from an assigned production line.' }, { status: 403 });
-  } else if (access.isLineSupervisor) {
-    return NextResponse.json({ success: false, error: 'You can download only exports from an assigned production line.' }, { status: 403 });
+  } else if (access.requiresPlant) {
+    return NextResponse.json({ success: false, error: 'This export is not tied to an assigned plant.' }, { status: 403 });
   }
   const { data: file, error: fileError } = await admin.from('regulatory_export_files').select('content_type,file_content').eq('company_id', context.companyId).eq('manifest_id', exportId).maybeSingle();
   if (fileError || !file) return NextResponse.json({ success: false, error: 'Export file contents are unavailable.' }, { status: 404 });

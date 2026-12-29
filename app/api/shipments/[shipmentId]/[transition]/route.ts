@@ -6,7 +6,7 @@ import { receivingEvent, shippingEvent } from '@/lib/traceability/shipment';
 export const runtime = 'nodejs';
 
 export async function POST(req: Request, { params }: { params: Promise<{ shipmentId: string; transition: string }> }) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   const { shipmentId, transition } = await params;
   if (!['dispatch', 'receive'].includes(transition)) return NextResponse.json({ success: false, errors: ['Unknown shipment transition'] }, { status: 404 });

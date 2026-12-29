@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, canUsePlant, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 import { aggregationEvent, commissioningEvent, createEpcisDocument, gs1DigitalLink, validateEpcisEvents, type EpcisEvent } from '@/lib/epcis/v2';
 import { createEpcis12Xml } from '@/lib/epcis/v1_2';
 
@@ -26,14 +26,17 @@ async function loadAllRows(makeQuery: (from: number, to: number) => any) {
 }
 
 export async function GET(req: Request) {
-  const { context, response } = await phase1Context();
+  const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
+  if (!hasPermission(context, 'export.epcis')) return NextResponse.json({ success: false, errors: ['Your role cannot download EPCIS or reconciliation files'] }, { status: 403 });
   const url = new URL(req.url);
   const format = url.searchParams.get('format') || 'json';
   const batch = url.searchParams.get('batch')?.trim() || '';
   const shipmentId = url.searchParams.get('shipment_id')?.trim() || '';
   if (!batch && !shipmentId) return NextResponse.json({ success: false, errors: ['batch or shipment_id is required'] }, { status: 400 });
   if (!['json', 'xml', 'csv'].includes(format)) return NextResponse.json({ success: false, errors: ['format must be json, xml or csv'] }, { status: 400 });
+  const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
+  if (!shipmentId && role !== 'company_admin') return NextResponse.json({ success: false, errors: ['Select a shipment in an assigned plant to export its traceability records.'] }, { status: 403 });
 
   const admin = getSupabaseAdmin();
   const events: EpcisEvent[] = [];
@@ -111,9 +114,11 @@ export async function GET(req: Request) {
     }
   }
   if (shipmentId) {
-    const { data: shipment, error: shipmentError } = await admin.from('shipments').select('id,plant_id,shipment_number')
+    const { data: shipment, error: shipmentError } = await admin.from('shipments').select('id,plant_id,production_line_id,shipment_number')
       .eq('company_id', context.companyId).eq('id', shipmentId).maybeSingle();
     if (shipmentError || !shipment) return NextResponse.json({ success: false, errors: ['Shipment not found'] }, { status: 404 });
+    if (!await canUsePlant(context, shipment.plant_id)) return NextResponse.json({ success: false, errors: ['You do not have access to this shipment plant.'] }, { status: 403 });
+    if ((role === 'line_supervisor' && !shipment.production_line_id) || (shipment.production_line_id && !await canUseLine(context, shipment.plant_id, shipment.production_line_id))) return NextResponse.json({ success: false, errors: ['You do not have access to this shipment production line.'] }, { status: 403 });
     const { data: records, error } = await loadAllRows((from, to) => admin.from('traceability_events').select('payload')
       .eq('company_id', context.companyId).eq('shipment_id', shipmentId).order('event_time', { ascending: true }).range(from, to));
     if (error) return NextResponse.json({ success: false, errors: ['Unable to load shipment event history'] }, { status: 500 });
@@ -150,7 +155,7 @@ export async function GET(req: Request) {
     try {
       return new Response(createEpcis12Xml(events), { headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Content-Disposition': 'attachment; filename="rxtrace-epcis-1.2.xml"' } });
     } catch (error) {
-      return NextResponse.json({ success: false, errors: [error instanceof Error ? error.message : 'Could not create EPCIS 1.2 XML'] }, { status: 422 });
+      return NextResponse.json({ success: false, errors: ['Could not create the EPCIS 1.2 file. Check the selected shipment data and try again.'] }, { status: 422 });
     }
   }
   const document = createEpcisDocument(events);
