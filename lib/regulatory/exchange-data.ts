@@ -3,11 +3,20 @@ import type { KenyaUnitRow } from '@/lib/regulatory/adapters';
 
 export type ExchangeSelection = { skuId: string; batch: string; shipmentId?: string | null };
 
+function queryFailure(message: string, error: unknown): Error {
+  const failure = new Error(message);
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && /^[A-Z0-9_]{2,32}$/.test(code)) {
+    Object.assign(failure, { databaseErrorCode: code });
+  }
+  return failure;
+}
+
 async function allRows(makeQuery: (from: number, to: number) => any, maxRows = 100000): Promise<any[]> {
   const result: any[] = [];
   for (let start = 0; start < maxRows; start += 1000) {
     const { data, error } = await makeQuery(start, Math.min(start + 999, maxRows - 1));
-    if (error) throw new Error('Could not load exchange records for this company.');
+    if (error) throw queryFailure('Could not load exchange records for this company.', error);
     result.push(...(data || []));
     if (!data || data.length < 1000) return result;
   }
@@ -18,7 +27,7 @@ async function byIds(admin: SupabaseClient, table: string, columns: string, comp
   const result: any[] = [];
   for (let start = 0; start < ids.length; start += 500) {
     const { data, error } = await admin.from(table).select(columns).eq('company_id', companyId).in('id', ids.slice(start, start + 500));
-    if (error) throw new Error('Could not load packaging hierarchy for this company.');
+    if (error) throw queryFailure('Could not load packaging hierarchy for this company.', error);
     result.push(...(data || []));
   }
   return result;
@@ -28,7 +37,7 @@ async function byForeignIds(admin: SupabaseClient, table: string, columns: strin
   const result: any[] = [];
   for (let start = 0; start < ids.length; start += 500) {
     const { data, error } = await admin.from(table).select(columns).eq('company_id', companyId).in(field, ids.slice(start, start + 500));
-    if (error) throw new Error('Could not load packaging hierarchy for this company.');
+    if (error) throw queryFailure('Could not load packaging hierarchy for this company.', error);
     result.push(...(data || []));
   }
   return result;
@@ -43,7 +52,10 @@ export async function listExchangeOptions(admin: SupabaseClient, companyId: stri
     admin.from('regulatory_file_profiles').select('column_mapping,profile_version').eq('company_id', companyId).eq('country_code', 'KE').eq('provider_key', 'trusttags-file').order('created_at', { ascending: false }).limit(1).maybeSingle(),
     admin.from('regulatory_adapter_profiles').select('id,profile_key,adapter_version,enabled,configuration,updated_at').eq('company_id', companyId).eq('country_code', 'KE').order('created_at', { ascending: false }).limit(1).maybeSingle(),
   ]);
-  if (shipments.error) throw new Error('Could not load shipment options.');
+  if (shipments.error) throw queryFailure('Could not load shipment options.', shipments.error);
+  if (profiles.error) throw queryFailure('Could not load Kenya regulatory profiles.', profiles.error);
+  if (mappings.error) throw queryFailure('Could not load Kenya regulatory profiles.', mappings.error);
+  if (adapterProfiles.error) throw queryFailure('Could not load Kenya regulatory profiles.', adapterProfiles.error);
   const skuById = new Map(skus.map((sku: any) => [String(sku.id), sku]));
   const batches = new Map<string, any>();
   for (const label of labels) {

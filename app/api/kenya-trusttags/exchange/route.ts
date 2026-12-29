@@ -14,6 +14,16 @@ import { regulatoryExchangeAccess } from '@/lib/regulatory/access';
 export const runtime = 'nodejs';
 
 function hash(value: string) { return createHash('sha256').update(value).digest('hex'); }
+function queryFailure(message: string, error: unknown) {
+  const failure = new Error(message);
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && /^[A-Z0-9_]{2,32}$/.test(code)) Object.assign(failure, { databaseErrorCode: code });
+  return failure;
+}
+function databaseErrorCode(error: unknown): string | null {
+  const code = (error as { databaseErrorCode?: unknown } | null)?.databaseErrorCode;
+  return typeof code === 'string' && /^[A-Z0-9_]{2,32}$/.test(code) ? code : null;
+}
 function errorCsv(errors: Array<{ row: number; field: string; code: string; message: string }>) {
   return ['row,field,code,message', ...errors.map((item) => [item.row,item.field,item.code,item.message].map(csvEscape).join(','))].join('\r\n');
 }
@@ -35,16 +45,21 @@ export async function GET(req: Request) {
   const auth = await authorize(req);
   if ('response' in auth) return auth.response!;
   const { context, admin } = auth;
+  const requestId = randomUUID();
+  let failureStage = 'bootstrap';
   try {
     const access = regulatoryExchangeAccess(context.seatRole, context.isOwner);
     const { data: configuration, error: configurationError } = await admin.rpc('bootstrap_kenya_trusttags_company', {
       p_company_id: context.companyId,
       p_actor_id: context.userId,
     });
-    if (configurationError || !configuration) throw new Error('Could not initialize the company TrustTags file-exchange profile.');
+    if (configurationError) throw queryFailure('Could not initialize the company TrustTags file-exchange profile.', configurationError);
+    if (!configuration) throw new Error('Could not initialize the company TrustTags file-exchange profile.');
+    failureStage = 'exchange_options';
     let options = await listExchangeOptions(admin, context.companyId);
     let allowedShipmentIds: string[] | null = null;
     if (access.requiresShipment || access.requiresPlant) {
+      failureStage = 'shipment_scope';
       const scopedShipments = [];
       for (const shipment of options.shipments as any[]) {
         const plantAllowed = shipment.plant_id ? await canUsePlant(context, String(shipment.plant_id)) : false;
@@ -62,30 +77,48 @@ export async function GET(req: Request) {
         options = { ...options, skus: [], batches: [], shipments: scopedShipments };
       }
     }
+    failureStage = 'export_history';
     const exportColumns = 'id,country_code,provider_key,file_type,adapter_version,file_name,checksum_sha256,row_count,status,request_id,sku_id,batch,shipment_id,created_by,created_at,download_count,last_downloaded_at,metadata';
     const exportsResult = allowedShipmentIds === null
       ? await admin.from('regulatory_export_manifests').select(exportColumns).eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500)
       : allowedShipmentIds.length
         ? await admin.from('regulatory_export_manifests').select(exportColumns).eq('company_id', context.companyId).in('shipment_id', allowedShipmentIds).order('created_at', { ascending: false }).limit(500)
         : { data: [], error: null };
-    if (exportsResult.error) throw new Error('Could not load exchange history.');
+    if (exportsResult.error) throw queryFailure('Could not load exchange history.', exportsResult.error);
     const exportIds = (exportsResult.data || []).map((item: any) => item.id);
+    failureStage = 'import_history';
     const importsResult = allowedShipmentIds === null
       ? await admin.from('regulatory_import_sessions').select('id,source_export_id,country_code,provider_key,request_id,source_file_name,source_checksum_sha256,file_version,status,row_count,accepted_count,rejected_count,duplicate_count,unknown_count,created_by,committed_at,created_at').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500)
       : exportIds.length
         ? await admin.from('regulatory_import_sessions').select('id,source_export_id,country_code,provider_key,request_id,source_file_name,source_checksum_sha256,file_version,status,row_count,accepted_count,rejected_count,duplicate_count,unknown_count,created_by,committed_at,created_at').eq('company_id', context.companyId).in('source_export_id', exportIds).order('created_at', { ascending: false }).limit(500)
         : { data: [], error: null };
-    if (importsResult.error) throw new Error('Could not load exchange history.');
+    if (importsResult.error) throw queryFailure('Could not load exchange history.', importsResult.error);
+    failureStage = 'export_audit_history';
     const [exportEventsResult, exportDownloadsResult] = exportIds.length ? await Promise.all([
       admin.from('regulatory_export_events').select('id,manifest_id,actor_id,event_type,from_status,to_status,metadata,created_at').eq('company_id', context.companyId).in('manifest_id', exportIds).order('created_at', { ascending: false }),
       admin.from('regulatory_export_downloads').select('id,manifest_id,downloaded_by,downloaded_at').eq('company_id', context.companyId).in('manifest_id', exportIds).order('downloaded_at', { ascending: false }),
     ]) : [{ data: [], error: null }, { data: [], error: null }];
-    if (exportEventsResult.error || exportDownloadsResult.error) throw new Error('Could not load export audit history.');
+    if (exportEventsResult.error) throw queryFailure('Could not load export audit history.', exportEventsResult.error);
+    if (exportDownloadsResult.error) throw queryFailure('Could not load export audit history.', exportDownloadsResult.error);
     return NextResponse.json({ success: true, configuration, adapter: KENYA_ADAPTER, provider: TRUSTTAGS_FILE_PROFILE, ...options,
       exports: exportsResult.data || [], imports: importsResult.data || [], exportEvents: exportEventsResult.data || [], exportDownloads: exportDownloadsResult.data || [],
-      permissions: { canExport: access.canCreate, canDownload: access.canDownload, canConfigure: access.canConfigure, requiresShipment: access.requiresShipment, isLineSupervisor: access.isLineSupervisor, canImport: access.canImport } });
+      permissions: { canExport: access.canCreate, canDownload: access.canDownload, canConfigure: access.canConfigure, requiresShipment: access.requiresShipment, isLineSupervisor: access.isLineSupervisor, canImport: access.canImport } }, { headers: { 'x-request-id': requestId } });
   } catch (error) {
-    return NextResponse.json({ success: false, error: 'Unable to load Kenya / TrustTags exchange right now.' }, { status: 500 });
+    console.error('kenya_exchange_get_failed', JSON.stringify({
+      event: 'kenya_exchange_get_failed',
+      request_id: requestId,
+      error_code: 'KENYA_EXCHANGE_LOAD_FAILED',
+      database_error_code: databaseErrorCode(error),
+      stage: failureStage,
+      company_id: context.companyId,
+      error_type: error instanceof Error ? error.name : 'UnknownError',
+    }));
+    return NextResponse.json({
+      success: false,
+      error: 'Unable to load Kenya / TrustTags exchange.',
+      error_code: 'KENYA_EXCHANGE_LOAD_FAILED',
+      request_id: requestId,
+    }, { status: 500, headers: { 'x-request-id': requestId } });
   }
 }
 
@@ -119,7 +152,7 @@ export async function POST(req: Request) {
   try {
     const stored = await admin.from('company_compliance_profiles').select('config,enabled,profile_key').eq('company_id', context.companyId).eq('country_code', 'KE').order('updated_at', { ascending: false }).limit(1).maybeSingle();
     if (stored.error) throw new Error('Could not load the company Kenya profile.');
-    const adapterProfileResult = await admin.from('regulatory_adapter_profiles').select('id,adapter_version,configuration').eq('company_id', context.companyId).eq('country_code', 'KE').order('created_at', { ascending: false }).limit(1).maybeSingle();
+    const adapterProfileResult = await admin.from('regulatory_adapter_profiles').select('id,profile_key,adapter_version,configuration').eq('company_id', context.companyId).eq('country_code', 'KE').order('created_at', { ascending: false }).limit(1).maybeSingle();
     if (adapterProfileResult.error) throw new Error('Could not load the versioned Kenya adapter configuration.');
     const profile = profileFrom(stored.data?.config, stored.data?.enabled !== false);
     const loaded = await loadKenyaExchangeRows(admin, context.companyId, selection, profile.identifiers.productRegistration || '');
@@ -178,7 +211,7 @@ export async function POST(req: Request) {
     const { data, error } = await admin.rpc('create_regulatory_export_atomic', { p_company_id: context.companyId, p_actor_id: context.userId,
       p_country_code: 'KE', p_provider_key: 'trusttags-file', p_file_type: fileType, p_adapter_version: KENYA_ADAPTER.adapterVersion,
       p_file_name: fileName, p_checksum: checksum, p_row_count: rowCount, p_request_id: requestId, p_request_hash: requestHash,
-      p_sku_id: selection.skuId, p_batch: selection.batch, p_shipment_id: selection.shipmentId, p_metadata: { unit_count: resultValidation.counts.units, box_count: resultValidation.counts.boxes, carton_count: resultValidation.counts.cartons, pallet_count: resultValidation.counts.pallets, profile_key: profile.profileId, adapter_profile_id: adapterProfileResult.data?.id || null, adapter_profile_version: adapterProfileResult.data?.adapter_version || KENYA_ADAPTER.adapterVersion, file_profile_version: TRUSTTAGS_FILE_PROFILE.profileVersion, ...(fileType === 'trusttags_csv' ? { column_mapping: columnMapping } : {}) }, p_content_type: contentType, p_file_content: content });
+      p_sku_id: selection.skuId, p_batch: selection.batch, p_shipment_id: selection.shipmentId, p_metadata: { unit_count: resultValidation.counts.units, box_count: resultValidation.counts.boxes, carton_count: resultValidation.counts.cartons, pallet_count: resultValidation.counts.pallets, profile_key: adapterProfileResult.data?.profile_key || profile.profileId, adapter_profile_id: adapterProfileResult.data?.id || null, adapter_profile_version: adapterProfileResult.data?.adapter_version || KENYA_ADAPTER.adapterVersion, file_profile_version: TRUSTTAGS_FILE_PROFILE.profileVersion, ...(fileType === 'trusttags_csv' ? { column_mapping: columnMapping } : {}) }, p_content_type: contentType, p_file_content: content });
     if (error) return NextResponse.json({ success: false, error: error.message.includes('REQUEST_ID_REUSED') ? 'This request ID was already used for different export data. Retry with a new request ID.' : 'Could not store the export manifest and file.' }, { status: error.message.includes('REQUEST_ID_REUSED') ? 409 : 500 });
     const result = Array.isArray(data) ? data[0] : data;
     return NextResponse.json({ success: true, manifest: result?.manifest, duplicate: Boolean(result?.duplicate), validation: resultValidation, fileName, fileType, version: KENYA_ADAPTER.adapterVersion, rowCount, checksum, createdAt, downloadUrl: `/api/kenya-trusttags/exports/${result?.manifest?.id}/download`, live_upload: false });
