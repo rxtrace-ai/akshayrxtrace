@@ -127,7 +127,7 @@ describe('Kenya / TrustTags GET against migration schema', () => {
         shipment_number text NOT NULL, request_id text NOT NULL, request_hash text NOT NULL, destination_name text NOT NULL,
         destination_gln text, country_code text, profile_key text, status text NOT NULL DEFAULT 'draft', created_by uuid NOT NULL,
         dispatched_at timestamptz, received_at timestamptz, received_by uuid, created_at timestamptz NOT NULL DEFAULT now(),
-        updated_at timestamptz NOT NULL DEFAULT now(), production_line_id uuid, UNIQUE(company_id,id)
+        updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(company_id,id)
       );
       CREATE TABLE company_compliance_profiles (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL REFERENCES companies(id),
@@ -145,6 +145,8 @@ describe('Kenya / TrustTags GET against migration schema', () => {
         created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
         UNIQUE(company_id,provider_key)
       );
+      INSERT INTO shipments (id,company_id,shipment_number,request_id,request_hash,destination_name,country_code,created_by)
+      VALUES ('00000000-0000-4000-8000-000000000904','${company}','KE-SHIP-001','ship-request-001','hash','Nairobi','KE','${actor}');
     `);
     await db.exec(readFileSync('supabase/migrations/20270112010000_kenya_trusttags_file_exchange.sql', 'utf8'));
     await db.exec(readFileSync('supabase/migrations/20270114010000_kenya_trusttags_bootstrap.sql', 'utf8'));
@@ -153,7 +155,7 @@ describe('Kenya / TrustTags GET against migration schema', () => {
 
   afterAll(async () => { await db?.close(); });
 
-  it('runs the actual exchange_options queries against migrations and returns 200', async () => {
+  it('loads shipment options against the confirmed deployed shipment columns and returns 200', async () => {
     const { GET } = await import('./route');
     const response = await GET(new Request('http://localhost/api/kenya-trusttags/exchange'));
     const body = await response.json();
@@ -162,5 +164,6 @@ describe('Kenya / TrustTags GET against migration schema', () => {
     expect(body.configuration).toMatchObject({ status: 'file_exchange_ready', provider_key: 'trusttags', mode: 'file_exchange' });
     expect(body.adapterProfile).toMatchObject({ profile_key: 'kenya-configurable-v1', adapter_version: 'ke-1.0.0' });
     expect(body.fileProfile).toMatchObject({ version: 'trusttags-csv-v1' });
+    expect(body.shipments).toMatchObject([{ id: '00000000-0000-4000-8000-000000000904', shipment_number: 'KE-SHIP-001', destination_name: 'Nairobi', status: 'draft' }]);
   }, 30000);
 });
