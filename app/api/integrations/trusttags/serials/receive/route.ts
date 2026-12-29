@@ -37,7 +37,7 @@ export async function POST(req: Request) {
 
   const { data: integration, error: integrationError } = await admin.from('regulatory_integrations').select('enabled,mode').eq('company_id', context.companyId).eq('provider_key', 'trusttags').maybeSingle();
   if (integrationError) return NextResponse.json({ success: false, requestId, status: 'error', errors: ['Unable to check provider configuration'] }, { status: 500 });
-  const enabled = Boolean(integration?.enabled);
+  const enabled = Boolean(integration?.enabled) && ['sandbox', 'production'].includes(integration?.mode);
   const configuredEnvironment = integration?.mode === 'production' ? 'production' : 'sandbox';
   const result = enabled && configuredEnvironment === environment
     ? await new TrustTagsAdapter().receiveSerials({ requestId, companyId: context.companyId, productId, batch, gtin, quantity, environment })

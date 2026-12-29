@@ -237,6 +237,7 @@ export default function KenyaTrustTagsExchangePage() {
     {error && <Alert variant="destructive"><AlertTriangle className="h-4 w-4" /><AlertDescription>{error}</AlertDescription></Alert>}
     {message && <Alert className="border-emerald-300 bg-emerald-50"><CheckCircle2 className="h-4 w-4 text-emerald-700" /><AlertDescription>{message}</AlertDescription></Alert>}
     {loading && <Alert><AlertDescription>Loading company adapter profile and exchange history…</AlertDescription></Alert>}
+    {data?.configuration?.message && <Alert className="border-blue-200 bg-blue-50"><CheckCircle2 className="h-4 w-4 text-blue-700" /><AlertDescription>{data.configuration.message}</AlertDescription></Alert>}
 
     <Card><CardHeader><CardTitle>1. Select data</CardTitle><CardDescription>Kenya rules are validated on the server. Shipment scope is required for Plant Managers and Line Supervisors.</CardDescription></CardHeader><CardContent className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
       <div><Label>Country</Label><Input value="Kenya (KE)" readOnly /></div>

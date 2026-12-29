@@ -31,14 +31,14 @@ export async function PUT(req: Request) {
   const country = String(body?.country_code || '').toUpperCase();
   const provider = String(body?.provider_key || '').toLowerCase();
   if (!['KE'].includes(country) || !['trusttags'].includes(provider)) return NextResponse.json({ error: 'Unsupported country or provider' }, { status: 400 });
-  const mode = body?.mode === 'production' ? 'production' : 'sandbox';
-  const endpointUrl = body?.endpoint_url ? String(body.endpoint_url) : null;
+  const mode = body?.mode === 'production' ? 'production' : body?.mode === 'file_exchange' ? 'file_exchange' : 'sandbox';
+  const endpointUrl = mode === 'file_exchange' || !body?.endpoint_url ? null : String(body.endpoint_url);
   if (endpointUrl) {
     try { const parsed = new URL(endpointUrl); if (parsed.protocol !== 'https:') throw new Error(); }
     catch { return NextResponse.json({ error: 'Endpoint must be a valid HTTPS URL' }, { status: 400 }); }
   }
   let credentialCiphertext: string | undefined;
-  if (body?.credential) {
+  if (body?.credential && mode !== 'file_exchange') {
     try { credentialCiphertext = encryptIntegrationSecret(String(body.credential)); }
     catch { return NextResponse.json({ error: 'Unable to save integration settings right now.' }, { status: 503 }); }
   }
@@ -46,7 +46,7 @@ export async function PUT(req: Request) {
   const configuration = {
     company_id: context.companyId, country_code: country, provider_key: provider, mode,
     enabled: Boolean(body?.enabled), endpoint_url: endpointUrl,
-    protocol_confirmed: false, connection_status: credentialCiphertext && endpointUrl ? 'configured' : 'not_connected',
+    protocol_confirmed: false, connection_status: mode === 'file_exchange' ? 'not_configured' : credentialCiphertext && endpointUrl ? 'configured' : 'not_connected',
     updated_by: context.userId, updated_at: new Date().toISOString(),
     ...(credentialCiphertext ? { credential_ciphertext: credentialCiphertext } : {}),
   };

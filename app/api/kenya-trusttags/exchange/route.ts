@@ -37,6 +37,11 @@ export async function GET(req: Request) {
   const { context, admin } = auth;
   try {
     const access = regulatoryExchangeAccess(context.seatRole, context.isOwner);
+    const { data: configuration, error: configurationError } = await admin.rpc('bootstrap_kenya_trusttags_company', {
+      p_company_id: context.companyId,
+      p_actor_id: context.userId,
+    });
+    if (configurationError || !configuration) throw new Error('Could not initialize the company TrustTags file-exchange profile.');
     let options = await listExchangeOptions(admin, context.companyId);
     let allowedShipmentIds: string[] | null = null;
     if (access.requiresShipment || access.requiresPlant) {
@@ -76,7 +81,7 @@ export async function GET(req: Request) {
       admin.from('regulatory_export_downloads').select('id,manifest_id,downloaded_by,downloaded_at').eq('company_id', context.companyId).in('manifest_id', exportIds).order('downloaded_at', { ascending: false }),
     ]) : [{ data: [], error: null }, { data: [], error: null }];
     if (exportEventsResult.error || exportDownloadsResult.error) throw new Error('Could not load export audit history.');
-    return NextResponse.json({ success: true, adapter: KENYA_ADAPTER, provider: TRUSTTAGS_FILE_PROFILE, ...options,
+    return NextResponse.json({ success: true, configuration, adapter: KENYA_ADAPTER, provider: TRUSTTAGS_FILE_PROFILE, ...options,
       exports: exportsResult.data || [], imports: importsResult.data || [], exportEvents: exportEventsResult.data || [], exportDownloads: exportDownloadsResult.data || [],
       permissions: { canExport: access.canCreate, canDownload: access.canDownload, canConfigure: access.canConfigure, requiresShipment: access.requiresShipment, isLineSupervisor: access.isLineSupervisor, canImport: access.canImport } });
   } catch (error) {
