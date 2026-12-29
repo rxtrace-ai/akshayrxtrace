@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -100,20 +100,17 @@ export default function HandsetsPage() {
     refresh();
   }, [refresh]);
 
-  if (canManage === false) return <div className="max-w-6xl rounded-lg border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">Only a Company Admin can manage handsets.</div>;
+  const activeHandsetCount = handsets.filter((h) => h.is_active).length;
+  const tokenShareMessage = plainToken
+    ? [
+        `RxTrace handset activation token: ${plainToken}`,
+        `Valid until: ${tokenExpiresAt ? new Date(tokenExpiresAt).toLocaleString() : "-"}`,
+        `Max activations: ${tokenMaxActivations > 0 ? String(tokenMaxActivations) : "-"}`,
+        "Open the scanner app, tap Activate, and enter this token.",
+      ].join("\n")
+    : "";
 
-  const activeHandsetCount = useMemo(() => handsets.filter((h) => h.is_active).length, [handsets]);
-  const tokenShareMessage = useMemo(() => {
-    if (!plainToken) return "";
-    const expiresLabel = tokenExpiresAt ? new Date(tokenExpiresAt).toLocaleString() : "-";
-    const maxLabel = tokenMaxActivations > 0 ? String(tokenMaxActivations) : "-";
-    return [
-      `RxTrace handset activation token: ${plainToken}`,
-      `Valid until: ${expiresLabel}`,
-      `Max activations: ${maxLabel}`,
-      "Open the scanner app, tap Activate, and enter this token.",
-    ].join("\n");
-  }, [plainToken, tokenExpiresAt, tokenMaxActivations]);
+  if (canManage === false) return <div className="max-w-6xl rounded-lg border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">Only a Company Admin can manage handsets.</div>;
 
   async function handleCreateToken() {
     setError("");

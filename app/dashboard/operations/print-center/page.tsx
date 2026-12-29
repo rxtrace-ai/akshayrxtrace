@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { saveAs } from 'file-saver';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -55,8 +55,16 @@ export default function PrintCenterPage() {
   const selectedRow = batchRows.find((row) => row.id === selectedRowId);
   const selectedBatch = batchOptions.find((item) => item.batch.toUpperCase() === batch.toUpperCase()) || (selectedRow ? { sku_code:selectedRow.sku_code, batch:selectedRow.batch, gtin:selectedRow.gtin, expiry:selectedRow.expiry, available_by_level:{unit:0,box:0,carton:0,pallet:0,...{[selectedRow.level]:selectedRow.available_quantity}} } : undefined);
   const available = selectedRow?.available_quantity || selectedBatch?.available_by_level[level] || 0;
-  async function refresh() { const [a, b] = await Promise.all([fetch('/api/print/manifests', { cache: 'no-store' }).then((r) => r.json()), fetch('/api/print/dispositions', { cache: 'no-store' }).then((r) => r.json())]); setManifests(a.items || []); setDispositions(b.items || []); }
-  async function loadBatchRows(offset = 0) {
+  const refresh = useCallback(async () => {
+    const [a, b] = await Promise.all([fetch('/api/print/manifests', { cache: 'no-store' }).then((r) => r.json()), fetch('/api/print/dispositions', { cache: 'no-store' }).then((r) => r.json())]);
+    setManifests(a.items || []);
+    setDispositions(b.items || []);
+  }, []);
+  const selectBatchRow = useCallback((row: BatchRow) => {
+    setSelectedRowId(row.id); setSkuCode(row.sku_code); setBatch(row.batch); setLevel(row.level);
+    setGenerationBatchId(row.generation_batch_id); setQuantity(String(row.available_quantity));
+  }, []);
+  const loadBatchRows = useCallback(async (offset = 0) => {
     setLoadingRows(true);
     try {
       const response = await fetch(`/api/print/batches?offset=${offset}`, { cache:'no-store' });
@@ -79,11 +87,7 @@ export default function PrintCenterPage() {
       }
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not load generated labels'); }
     finally { setLoadingRows(false); }
-  }
-  function selectBatchRow(row: BatchRow) {
-    setSelectedRowId(row.id); setSkuCode(row.sku_code); setBatch(row.batch); setLevel(row.level);
-    setGenerationBatchId(row.generation_batch_id); setQuantity(String(row.available_quantity));
-  }
+  }, [selectBatchRow]);
   useEffect(() => {
     if (!selectedRow || !scope) return;
     let active = true;
@@ -94,8 +98,8 @@ export default function PrintCenterPage() {
       .then((items) => { if (!active) return; setLoadedLabels(items); setLoadedLabelRowId(selectedRow.id); try { localStorage.setItem(key, JSON.stringify(items)); } catch { /* Large batches stay in memory. */ } })
       .catch(() => { /* Already loaded labels remain available locally. */ });
     return () => { active = false; };
-  }, [selectedRowId, scope]);
-  async function syncLocalQueue() {
+  }, [selectedRow, scope]);
+  const syncLocalQueue = useCallback(async () => {
     if (!scope || syncing.current || !navigator.onLine) return;
     syncing.current = true;
     const key = `rxtrace:print-queue:${scope}`;
@@ -122,18 +126,17 @@ export default function PrintCenterPage() {
       await refresh();
     } catch { /* Keep the queue in order for the next connection. */ }
     finally { syncing.current = false; }
-  }
-  useEffect(() => { if (!scope) return; void syncLocalQueue(); const onOnline = () => void syncLocalQueue(); window.addEventListener('online', onOnline); return () => window.removeEventListener('online', onOnline); }, [scope, agentRunning]);
-  useEffect(() => { if (!scope) return; try { const cached=JSON.parse(localStorage.getItem(`rxtrace:printers:${scope}`) || '[]'); if (!profiles.length && Array.isArray(cached)) setProfiles(cached); } catch { /* Local profile cache is optional. */ } }, [scope]);
+  }, [agentRunning, refresh, scope]);
+  useEffect(() => { if (!scope) return; void syncLocalQueue(); const onOnline = () => void syncLocalQueue(); window.addEventListener('online', onOnline); return () => window.removeEventListener('online', onOnline); }, [scope, syncLocalQueue]);
+  useEffect(() => { if (!scope) return; try { const cached=JSON.parse(localStorage.getItem(`rxtrace:printers:${scope}`) || '[]'); if (!profiles.length && Array.isArray(cached)) setProfiles(cached); } catch { /* Local profile cache is optional. */ } }, [scope, profiles.length]);
   useEffect(() => { if (!scope || !profiles.length) return; try { localStorage.setItem(`rxtrace:printers:${scope}`,JSON.stringify(profiles)); } catch { /* Local cache is optional. */ } }, [scope,profiles]);
-  useEffect(() => { refresh().catch(() => setMessage('Could not load print history.')); void loadBatchRows(); fetch('/api/print/options', { cache: 'no-store' }).then(async (response) => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load SKUs'); setSkus(body.items || []); }).catch(() => setMessage('Could not load company SKUs.')); loadPrinters(); }, []);
   useEffect(() => {
     if (!plantId) { setLines([]); setProductionLineId(''); setProductionLine(''); return; }
     let active = true;
     fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plantId)}`, { cache:'no-store' }).then(async (response) => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load production lines'); if (active) setLines(body.items || []); }).catch(() => { if (active) setLines([]); });
     return () => { active = false; };
   }, [plantId]);
-  async function loadPrinters() {
+  const loadPrinters = useCallback(async () => {
     setAgentState('checking'); setMessage('');
     let healthResponded = false;
     try {
@@ -157,7 +160,8 @@ export default function PrintCenterPage() {
     }
     try { const response = await fetch('/api/print/printers', { cache:'no-store' }); const body = await response.json(); if (response.ok) setProfiles(body.items || []); } catch { /* profile list is optional until configured */ }
     try { const response = await fetch('/api/print/plants', { cache:'no-store' }); const body = await response.json(); if (response.ok) setPlants(body.items || []); } catch { /* plants are optional for companies without plant setup */ }
-  }
+  }, []);
+  useEffect(() => { refresh().catch(() => setMessage('Could not load print history.')); void loadBatchRows(); fetch('/api/print/options', { cache: 'no-store' }).then(async (response) => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load SKUs'); setSkus(body.items || []); }).catch(() => setMessage('Could not load company SKUs.')); loadPrinters(); }, [loadBatchRows, loadPrinters, refresh]);
   async function testSelectedPrinter(selectedPrinterId = printerId) {
     setBusy(true); setMessage('');
     try {
