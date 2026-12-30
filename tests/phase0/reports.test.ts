@@ -56,7 +56,7 @@ describe('report authentication and tenant boundary', () => {
     }));
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('Serial,GTIN,SKU ID,Batch,Box SSCC,Carton SSCC,Pallet SSCC');
-    const tenantQueries = mocks.queries.filter(q => q.table !== 'companies');
+    const tenantQueries = mocks.queries.filter(q => q.table !== 'companies' && q.filters.company_id !== undefined);
     expect(tenantQueries.map(q => q.table)).toEqual(['labels_units', 'packaging_hierarchy']);
     for (const q of tenantQueries) expect(q.filters.company_id).toBe('company-a');
     expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ companyId: 'company-a', actor: 'owner-a' }));

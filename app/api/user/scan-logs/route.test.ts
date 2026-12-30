@@ -24,6 +24,13 @@ vi.mock("@/lib/supabase/admin", () => ({
 vi.mock("@/lib/company/resolve", () => ({
   resolveCompanyForUser: async () => ({ companyId: "company-1", company: { id: "company-1" }, isOwner: true }),
 }));
+vi.mock("@/lib/phase1/auth", () => ({
+  phase1Context: async () => ({ context: { userId: "user-1", companyId: "company-1", isOwner: true, seatRole: null } }),
+  hasPermission: () => true,
+  getCurrentUserRole: () => "company_admin",
+  canUseLine: async () => true,
+  canUsePlant: async () => true,
+}));
 
 describe("GET /api/user/scan-logs", () => {
   beforeEach(() => {

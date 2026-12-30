@@ -23,9 +23,11 @@ import {
   Smartphone,
   Printer,
   Globe2,
+  Network,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { getPhase44DashboardLinks, PHASE44_DASHBOARD_LINKS } from "@/lib/phase44/dashboard-navigation";
+import { canSeeIntegrationHub } from "@/lib/integrations/dashboardNavigation";
 
 const MENU = [
   { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
@@ -42,6 +44,7 @@ const MENU = [
   { label: "Handsets", path: "/dashboard/handsets", icon: Smartphone },
   { label: "Scan Logs", path: "/dashboard/scans", icon: ScanLine },
   { label: "Regulatory Submissions", path: "/dashboard/reports/regulatory-submissions", icon: Globe2 },
+  { label: "Integration Hub", path: "/dashboard/integrations", icon: Network },
   { ...PHASE44_DASHBOARD_LINKS[0], icon: FileText },
   { label: "Kenya / TrustTags Exchange", path: "/dashboard/kenya-trusttags", icon: Globe2 },
   { label: "Print Center", path: "/dashboard/operations/print-center", icon: Printer },
@@ -54,12 +57,13 @@ export default function Sidebar() {
   const pathname = usePathname();
   const [collapsed, setCollapsed] = useState(false);
   const [permissions, setPermissions] = useState<string[] | null>(null);
+  const [role, setRole] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     fetch('/api/user/permissions/context', { cache: 'no-store' })
       .then((response) => response.json())
-      .then((body) => { if (active && Array.isArray(body?.permissions)) setPermissions(body.permissions); })
+      .then((body) => { if (active && Array.isArray(body?.permissions)) { setPermissions(body.permissions); setRole(typeof body?.role === 'string' ? body.role : null); } })
       .catch(() => undefined);
     return () => { active = false; };
   }, []);
@@ -100,6 +104,8 @@ export default function Sidebar() {
       <nav className="flex-1 px-2 py-4 space-y-1 overflow-y-auto">
         {MENU.filter((item) => {
           const isPhase44Link = PHASE44_DASHBOARD_LINKS.some((link) => link.path === item.path);
+          const isIntegrationHub = item.path === "/dashboard/integrations";
+          if (isIntegrationHub) return canSeeIntegrationHub(role);
           return !isPhase44Link || getPhase44DashboardLinks(permissions).some((link) => link.path === item.path);
         }).map((item) => {
           const active = pathname === item.path || pathname?.startsWith(item.path + "/");
