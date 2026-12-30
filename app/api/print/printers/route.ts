@@ -31,22 +31,28 @@ export async function POST(req: Request) {
   const line = String(selectedLine.name);
   const name = String(body.printer_name || '').trim();
   const connection = String(body.connection_type || '');
+  const printerType = String(body.printer_type || (connection === 'windows' || connection === 'usb' ? 'label' : connection === 'ethernet' ? 'industrial' : 'manual')).toLowerCase();
+  const protocol = body.protocol ? String(body.protocol).trim().slice(0, 120) : '';
   const supported: string[] = Array.isArray(body.supported_formats) ? [...new Set<string>(body.supported_formats.map((v: unknown) => String(v).toLowerCase()))] : [];
-  const validation=validatePrinterProfile({name,line,connection,formats:supported,ip:body.ip_address,port:Number(body.port),baudRate:Number(body.baud_rate),localIdentifier:body.local_identifier});
+  const validation=validatePrinterProfile({name,line,connection,formats:supported,ip:body.ip_address,port:Number(body.port),baudRate:Number(body.baud_rate),localIdentifier:body.local_identifier,printerType,protocol});
   if (!validation.ok) return NextResponse.json({error:validation.error},{status:400});
-  if (!canSavePrinterProfile(body.connection_tested===true,body.confirmed===true)) return NextResponse.json({ error: 'Test the connection and confirm the printer before saving its profile' }, { status: 400 });
+  if (!validation.modelProtocolRequired && !canSavePrinterProfile(body.connection_tested===true,body.confirmed===true)) return NextResponse.json({ error: 'Test the connection and confirm the printer before saving its profile' }, { status: 400 });
   const row = {
     company_id: context.companyId, plant_id: plantId, production_line: line, production_line_id: lineId,
     printer_name: name, brand: body.brand ? String(body.brand).trim() : null, model: body.model ? String(body.model).trim() : null,
-    printer_type: connection === 'windows' || connection === 'usb' ? 'windows' : connection === 'ethernet' ? 'industrial' : 'manual',
+    printer_type: printerType,
     connection_type: connection, local_identifier: body.local_identifier ? String(body.local_identifier) : null,
     ip_address: body.ip_address ? String(body.ip_address) : null, port: body.port ? Number(body.port) : null,
     baud_rate: body.baud_rate ? Number(body.baud_rate) : null, supported_formats: supported,
-    default_template: body.default_template || 'standard-unit', last_connection_status: 'connected', last_connection_at: new Date().toISOString(), created_by: context.userId,
+    protocol: protocol || null, device_id: body.device_id ? String(body.device_id).slice(0, 160) : null,
+    windows_queue_name: body.windows_queue_name ? String(body.windows_queue_name).slice(0, 160) : (connection === 'windows' ? String(body.local_identifier || '').slice(0, 160) || null : null),
+    usb_identifier: body.usb_identifier ? String(body.usb_identifier).slice(0, 160) : (connection === 'usb' ? String(body.local_identifier || '').slice(0, 160) || null : null),
+    default_template: body.default_template || 'standard-unit', last_connection_status: validation.modelProtocolRequired ? 'unknown' : 'connected',
+    last_connection_at: validation.modelProtocolRequired ? null : new Date().toISOString(), created_by: context.userId,
   };
   const { data, error } = await admin.from('print_printer_profiles').insert(row).select('*').single();
   if (error) return NextResponse.json({ error: 'Unable to save printer profile' }, { status: 500 });
-  return NextResponse.json({ item: data }, { status: 201 });
+  return NextResponse.json({ item: data, model_protocol_required: validation.modelProtocolRequired }, { status: 201 });
 }
 
 export async function PATCH(req: Request) {
@@ -66,14 +72,24 @@ export async function PATCH(req: Request) {
   if (body?.is_active === false) patch.is_active = false;
   if (['connected','failed','offline'].includes(status)) { patch.last_connection_status = status; patch.last_connection_at = new Date().toISOString(); }
   if (body?.edit === true) {
-    if (body.connection_tested !== true || body.confirmed !== true) return NextResponse.json({ error:'Test and confirm changes before saving' }, { status:400 });
     const name = String(body.printer_name || existing.printer_name).trim();
     const model = String(body.model || existing.model || '').trim();
     const connection = String(body.connection_type || existing.connection_type);
+    const printerType = String(body.printer_type || existing.printer_type || 'manual').toLowerCase();
+    const protocol = body.protocol !== undefined ? String(body.protocol || '').trim().slice(0, 120) : String(existing.protocol || '');
     const formats = Array.isArray(body.supported_formats) ? body.supported_formats.map((value: unknown) => String(value).toLowerCase()) : existing.supported_formats;
-    const validation = validatePrinterProfile({ name, line:existing.production_line, connection, formats, ip:body.ip_address ?? existing.ip_address, port:Number(body.port ?? existing.port), baudRate:Number(body.baud_rate ?? existing.baud_rate), localIdentifier:body.local_identifier ?? existing.local_identifier });
+    const validation = validatePrinterProfile({ name, line:existing.production_line, connection, formats, ip:body.ip_address ?? existing.ip_address, port:Number(body.port ?? existing.port), baudRate:Number(body.baud_rate ?? existing.baud_rate), localIdentifier:body.local_identifier ?? existing.local_identifier, printerType, protocol });
     if (!validation.ok) return NextResponse.json({ error:validation.error }, { status:400 });
-    Object.assign(patch, { printer_name:name, model, brand:body.brand ?? existing.brand, connection_type:connection, supported_formats:formats, ip_address:body.ip_address ?? existing.ip_address, port:body.port ?? existing.port, baud_rate:body.baud_rate ?? existing.baud_rate, local_identifier:body.local_identifier ?? existing.local_identifier, last_connection_status:'connected', last_connection_at:new Date().toISOString() });
+    if (!validation.modelProtocolRequired && (body.connection_tested !== true || body.confirmed !== true)) return NextResponse.json({ error:'Test and confirm changes before saving' }, { status:400 });
+    Object.assign(patch, {
+      printer_name:name, model, brand:body.brand ?? existing.brand, printer_type:printerType, protocol:protocol || null,
+      device_id:body.device_id ?? existing.device_id, connection_type:connection, supported_formats:formats,
+      ip_address:body.ip_address ?? existing.ip_address, port:body.port ?? existing.port, baud_rate:body.baud_rate ?? existing.baud_rate,
+      local_identifier:body.local_identifier ?? existing.local_identifier, windows_queue_name:body.windows_queue_name ?? existing.windows_queue_name,
+      usb_identifier:body.usb_identifier ?? existing.usb_identifier,
+      last_connection_status:validation.modelProtocolRequired ? 'unknown' : 'connected',
+      last_connection_at:validation.modelProtocolRequired ? null : new Date().toISOString(),
+    });
   }
   if (Object.keys(patch).length === 1) return NextResponse.json({ error:'No printer changes supplied' }, { status:400 });
   const { data, error } = await admin.from('print_printer_profiles').update(patch).eq('company_id',context.companyId).eq('id',id).select('id').maybeSingle();

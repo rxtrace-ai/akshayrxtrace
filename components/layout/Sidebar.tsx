@@ -24,6 +24,7 @@ import {
   Printer,
   Globe2,
   Network,
+  Cpu,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { getPhase44DashboardLinks, PHASE44_DASHBOARD_LINKS } from "@/lib/phase44/dashboard-navigation";
@@ -48,6 +49,7 @@ const MENU = [
   { ...PHASE44_DASHBOARD_LINKS[0], icon: FileText },
   { label: "Kenya / TrustTags Exchange", path: "/dashboard/kenya-trusttags", icon: Globe2 },
   { label: "Print Center", path: "/dashboard/operations/print-center", icon: Printer },
+  { label: "Hardware Integration", path: "/dashboard/hardware", icon: Cpu },
   { ...PHASE44_DASHBOARD_LINKS[1], icon: FileText },
   { label: "Help & Support", path: "/dashboard/help", icon: HelpCircle },
   { label: "Settings", path: "/dashboard/settings", icon: Settings },
@@ -105,7 +107,9 @@ export default function Sidebar() {
         {MENU.filter((item) => {
           const isPhase44Link = PHASE44_DASHBOARD_LINKS.some((link) => link.path === item.path);
           const isIntegrationHub = item.path === "/dashboard/integrations";
+          const isHardware = item.path === "/dashboard/hardware";
           if (isIntegrationHub) return canSeeIntegrationHub(role);
+          if (isHardware) return Boolean(permissions?.some((permission) => ["print.execute", "print.manage", "audit.view"].includes(permission)));
           return !isPhase44Link || getPhase44DashboardLinks(permissions).some((link) => link.path === item.path);
         }).map((item) => {
           const active = pathname === item.path || pathname?.startsWith(item.path + "/");

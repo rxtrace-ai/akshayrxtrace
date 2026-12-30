@@ -1,22 +1,80 @@
-# RxTrace Local Print Agent
+# RxTrace Local Line Agent
 
-The RxTrace web app connects to this optional Windows helper at `http://127.0.0.1:17832`.
+The Local Line Agent runs on the customer’s production computer. RxTrace Cloud manages configuration, jobs, audit and synchronization. The agent communicates with local hardware and keeps already-loaded jobs and event uploads available during temporary internet loss.
 
-On each Windows print workstation, install Node.js and this repository, then run in PowerShell:
-
-```powershell
-cd 'C:\path\to\Rxtrace blockchain'
-$env:RXTRACE_PRINT_AGENT_ORIGINS = 'https://your-rxtrace-domain.example'
-$env:RXTRACE_PRINT_AGENT_DATA_DIR = "$env:LOCALAPPDATA\RxTrace\PrintAgent"
-npm run print-agent
+```text
+RxTrace Cloud ⇄ signed HTTPS sync ⇄ RxTrace Local Line Agent → local devices
 ```
 
-Keep that PowerShell process running or install the command as a Windows service under the print workstation account. The agent listens on `127.0.0.1:17832`. The allowed origins must include the exact RxTrace web origin, including scheme and port. The default origins are `http://localhost:3000` and `http://127.0.0.1:3000`.
+The agent binds to `127.0.0.1` and does not expose a printer, PLC or reject mechanism to the public internet. It does not contain a Supabase service key or database credential. Pairing creates an agent token on the workstation; RxTrace stores only its SHA-256 hash. The token is kept in the agent data directory and is never returned by an agent endpoint.
 
-The agent exposes `GET /api/health`, `GET /api/printers`, `POST /api/printers`, `DELETE /api/printers?name=...`, `POST /api/test-connection`, `POST /api/print`, and `GET /api/print-status?request_id=...`. Legacy `/health`, `/printers`, `/test-connection`, and `/print` remain available. Accepted print requests and configured printer profiles are persisted in the data directory as `jobs.json` and `printers.json`.
+## Install and run on Windows
 
-Windows printer discovery uses the installed Windows queue and driver list. Network printers are tested only after an operator enters their IP address and port.
+Install Node.js 24 and check out the RxTrace app on the production workstation. Set the exact dashboard origin and a user-owned data directory before starting the service:
 
-Industrial raw jobs support ZPL, EPL, TXT, and CSV over Ethernet and RS-232. Windows queues and USB mapped to an installed Windows queue use the Windows driver for PDF, PNG, JPG, TXT, and CSV. USB and RS-232 profiles require a Windows queue or COM port identifier. The connection test checks that the OS device exists and does not silently open a printer connection.
+```powershell
+$env:RXTRACE_LINE_AGENT_ORIGINS = 'https://your-rxtrace-domain.example'
+$env:RXTRACE_LINE_AGENT_DATA_DIR = "$env:LOCALAPPDATA\RxTrace\LineAgent"
+npm run line-agent
+```
 
-Save printer profiles in Print Center only after a successful connection test and confirmation. Do not expose this loopback service to the network.
+The `print-agent` script is an alias for the same Local Line Agent. The default local URL is `http://127.0.0.1:17832`. Do not set an allowed origin to `*` and do not bind the agent to a LAN interface.
+
+For a service installation, install NSSM on the workstation, set `NSSM_PATH` to its executable, and run `npm run line-agent:install-service` from an elevated PowerShell window. Configure the Windows service to run as the workstation account that owns the printer queues. For a user-session startup task, run `npm run line-agent:install-startup`; this starts the agent when that Windows account signs in. The process handles normal stop signals, persists its event queue before shutdown, and can be configured by the service manager to restart after a crash.
+
+## Pair a production line
+
+1. Apply the Phase 6.1 migration.
+2. In RxTrace, open **Hardware Integration**, select the current plant and line, and generate a one-time pairing code. It expires after ten minutes.
+3. With the dashboard open on the workstation, pair the local agent from the page. Pairing is performed over HTTPS to that dashboard’s origin.
+4. The agent is assigned to the company, plant and production line encoded in the pairing code. It stores an installation ID and random token locally. A code can be redeemed only once.
+
+Company and line scope comes from the authenticated RxTrace session. The agent cannot choose or change its tenant scope after pairing.
+
+## Operating modes
+
+- **Manual:** RxTrace downloads PDF, PNG, ZPL, EPL, TXT or CSV output. The operator prints it and scans the applied code.
+- **Semi-automatic:** the agent sends a loaded print job to a Windows queue, USB-mapped queue, Ethernet printer or RS-232 printer. Scanner events synchronize when cloud access is available. Operators handle rejects.
+- **Fully connected:** configured adapters exchange scanner, PLC, sensor, encoder, reject and aggregation events through the agent. Device-specific PLC and reject behavior requires a matching adapter. Generic adapters return a clear unconfigured or model-protocol status.
+
+## Adapter framework and device discovery
+
+`adapters.mjs` defines the hardware adapter contract: `discover`, `connect`, `disconnect`, `getStatus`, `testConnection`, `print`, `scan`, `readInput`, `writeOutput`, `start`, `stop`, `reset`, `getCapabilities` and `getDiagnostics`. Device status includes ID, manufacturer, model, connection type, firmware, supported formats, status, last-seen time, error code and a friendly error.
+
+Windows printer queues are discovered through the installed Windows driver list. Generic local device profiles can be registered using `POST /api/devices`. Set `RXTRACE_AGENT_SIMULATOR=1` to expose a label printer, USB scanner, PLC, sensor, encoder, rejector and HMI simulator for foundation work. Simulator results are marked as simulated and are not reported as real hardware.
+
+CIJ and TIJ devices use generic adapter slots. When their protocol is not configured, the agent returns **Model protocol required** and does not claim a live connection. Manual file output remains available. A customer-specific model/protocol adapter can be added after the printer make, model and protocol are known.
+
+## Local API
+
+All endpoints are loopback-only and apply the exact-origin allowlist.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/health` | Agent health |
+| `GET /api/status` | Pairing, scope, cloud and queued-event status (no token) |
+| `POST /api/sync` | Retry pending signed uploads |
+| `POST /api/unpair` | Clear local credentials when no events are waiting |
+| `GET /api/devices` | Discovered and configured device inventory |
+| `POST /api/devices/discover` | Discover devices and queue discovery events |
+| `POST /api/devices` | Save a generic local device profile |
+| `GET /api/device-status?device_id=...` | Device status |
+| `POST /api/device-test` | Test an adapter connection |
+| `POST /api/jobs` | Send a loaded print job; supports the existing Print Center formats |
+| `POST /api/scan-events` | Queue scan and verification events |
+| `POST /api/aggregation-events` | Queue accepted aggregation events |
+| `POST /api/plc/input` | Read through a configured PLC/gateway adapter |
+| `POST /api/plc/output` | Write a confirmed output through an adapter |
+| `POST /api/reject` | Send a confirmed local reject command through an adapter |
+| `GET /api/events` | Local event queue and job history |
+| `GET /api/logs` | Recent local agent logs |
+
+Legacy Print Center endpoints (`/api/printers`, `/api/print`, `/api/print-status` and `/api/test-connection`) remain available.
+
+## Offline operation and synchronization
+
+Print data already loaded on the workstation can be sent to a local printer while RxTrace Cloud is unavailable. Scan, device, print, PLC and reject events are written to `events.json` first. The agent retries a signed HTTPS upload with bounded exponential backoff and removes entries only after RxTrace acknowledges their event IDs. Cloud insertions are idempotent per agent and event ID; accepted events are added to append-only Phase 4.4 audit reporting.
+
+Pairing, new cloud jobs, profile changes that require cloud authorization, and cloud reports need an internet connection. The dashboard displays a clear offline or pending-sync state. It does not silently claim a cloud operation succeeded.
+
+Local files include `agent.json`, `devices.json`, `printers.json`, `jobs.json`, `events.json`, `event-identities.json` and `agent.log`. Keep the data directory on the production computer, restrict it to the Windows service account, and include it in the site’s protected backup policy. Do not copy it into public artifacts or source control.

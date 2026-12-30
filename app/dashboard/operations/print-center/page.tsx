@@ -46,7 +46,7 @@ export default function PrintCenterPage() {
   const { plants, lines, plantId, lineId: productionLineId } = useOperationalContext();
   const [batchRows, setBatchRows] = useState<BatchRow[]>([]); const [selectedRowId, setSelectedRowId] = useState(''); const [hasMoreRows, setHasMoreRows] = useState(false); const [nextBatchOffset, setNextBatchOffset] = useState(0); const [loadingRows, setLoadingRows] = useState(false);
   const [scope, setScope] = useState(''); const [loadedLabels, setLoadedLabels] = useState<any[]>([]); const [loadedLabelRowId, setLoadedLabelRowId] = useState(''); const syncing = useRef(false);
-  const [manualPrinter, setManualPrinter] = useState({ brand:'', model:'', printer_name:'', connection_type:'ethernet', ip_address:'', port:'9100', baud_rate:'9600', supported_format:'ZPL', production_line:'', local_identifier:'' });
+  const [manualPrinter, setManualPrinter] = useState({ brand:'', model:'', printer_name:'', printer_type:'label', protocol:'', connection_type:'ethernet', ip_address:'', port:'9100', baud_rate:'9600', supported_format:'ZPL', production_line:'', local_identifier:'' });
   const [editingPrinterId, setEditingPrinterId] = useState('');
   const [showPrinterSetup, setShowPrinterSetup] = useState(false);
   const [detailManifestId, setDetailManifestId] = useState('');
@@ -169,11 +169,12 @@ export default function PrintCenterPage() {
       const detected = printers.find((item) => item.name === selectedPrinterId);
       if (!agentRunning) throw new Error('Local Print Agent is offline. Refresh/detect printers after starting it.');
       if (!profile && !detected) throw new Error('Choose a detected or configured printer first.');
+      if (profile && ['cij','tij'].includes(String(profile.printer_type || '').toLowerCase())) throw new Error('Model protocol required. Use Download Label until a model-specific CIJ/TIJ adapter is installed.');
       const response = await fetch('http://127.0.0.1:17832/api/test-connection', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ connection_type:profile?.connection_type || detected?.type || 'windows', printer_name:profile?.printer_name || detected?.name, local_identifier:profile?.local_identifier || detected?.connection_identifier || detected?.identifier, ip_address:profile?.ip_address, port:profile?.port }) });
       const result = await response.json();
       if (!response.ok || result.connected !== true) { setAgentState('connection-failed'); throw new Error('Connection test failed'); }
       setAgentState('detected'); setMessage(`Printer ready: ${profile?.printer_name || detected?.name}.`);
-    } catch { setAgentState('connection-failed'); setMessage('Connection test failed'); }
+    } catch (reason) { setAgentState('connection-failed'); setMessage(reason instanceof Error ? reason.message : 'Connection test failed'); }
     finally { setBusy(false); }
   }
   useEffect(() => {
@@ -229,6 +230,7 @@ export default function PrintCenterPage() {
       if (!row) throw new Error('Select a generated batch first.');
       if (!plantId || !productionLineId) throw new Error('Select a plant and production line first.');
       if (!agentRunning || (!profile && !detected)) throw new Error('Printer unavailable. Please check your connection.');
+      if (profile && ['cij','tij'].includes(String(profile.printer_type || '').toLowerCase())) throw new Error('Model protocol required. Download the print file until a model-specific adapter is installed.');
       if (profile?.supported_formats?.length && !profile.supported_formats.includes(format.toLowerCase())) throw new Error('Choose a format supported by this printer.');
       if (detected?.supported_formats?.length && !detected.supported_formats.map((value:string)=>value.toLowerCase()).includes(format.toLowerCase())) throw new Error('Choose a format supported by this printer.');
       const count = Number(quantity);
@@ -265,13 +267,22 @@ export default function PrintCenterPage() {
   async function addManualPrinter() {
     setBusy(true); setMessage('');
     try {
-      const test = await fetch('http://127.0.0.1:17832/test-connection', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ connection_type:manualPrinter.connection_type, ip_address:manualPrinter.ip_address, port:Number(manualPrinter.port), printer_name:manualPrinter.printer_name, local_identifier:manualPrinter.local_identifier }) });
-      const testBody = await test.json(); if (!test.ok || !testBody.connected) throw new Error(testBody.message || 'Printer connection test failed. Check the connection details.');
-      if (!window.confirm(`Connection test passed. Save ${manualPrinter.printer_name} as an active printer profile?`)) { setMessage('Connection test passed; profile was not saved.'); return; }
-      const response = await fetch('/api/print/printers', { method:editingPrinterId?'PATCH':'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ ...manualPrinter, id:editingPrinterId || undefined, edit:Boolean(editingPrinterId), plant_id:plantId, production_line_id:productionLineId, production_line:lines.find((item)=>item.id===productionLineId)?.name || '', port:manualPrinter.port ? Number(manualPrinter.port) : null, baud_rate:Number(manualPrinter.baud_rate), supported_formats:[manualPrinter.supported_format], local_identifier:manualPrinter.local_identifier, connection_tested:true, confirmed:true }) });
+      const modelAdapterRequired = ['cij','tij'].includes(manualPrinter.printer_type);
+      let connectionTested = false;
+      if (!modelAdapterRequired) {
+        const test = await fetch('http://127.0.0.1:17832/test-connection', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ connection_type:manualPrinter.connection_type, ip_address:manualPrinter.ip_address, port:Number(manualPrinter.port), printer_name:manualPrinter.printer_name, local_identifier:manualPrinter.local_identifier }) });
+        const testBody = await test.json(); if (!test.ok || !testBody.connected) throw new Error(testBody.message || 'Printer connection test failed. Check the connection details.');
+        connectionTested = true;
+        if (!window.confirm(`Connection test passed. Save ${manualPrinter.printer_name} as an active printer profile?`)) { setMessage('Connection test passed; profile was not saved.'); return; }
+      }
+      const response = await fetch('/api/print/printers', { method:editingPrinterId?'PATCH':'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ ...manualPrinter, id:editingPrinterId || undefined, edit:Boolean(editingPrinterId), plant_id:plantId, production_line_id:productionLineId, production_line:lines.find((item)=>item.id===productionLineId)?.name || '', port:manualPrinter.port ? Number(manualPrinter.port) : null, baud_rate:Number(manualPrinter.baud_rate), supported_formats:[manualPrinter.supported_format], local_identifier:manualPrinter.local_identifier, connection_tested:connectionTested, confirmed:true }) });
       const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not save printer profile');
-      await fetch('http://127.0.0.1:17832/api/printers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({printer_name:manualPrinter.printer_name,model:manualPrinter.model,connection_type:manualPrinter.connection_type,ip_address:manualPrinter.ip_address,port:Number(manualPrinter.port),baud_rate:Number(manualPrinter.baud_rate),local_identifier:manualPrinter.local_identifier,supported_formats:[manualPrinter.supported_format.toLowerCase()],connection_tested:true,confirmed:true})}).catch(()=>null);
-      setMessage(`Printer profile ${manualPrinter.printer_name} saved after a successful connection test.`); setEditingPrinterId(''); setManualPrinter({ brand:'',model:'',printer_name:'',connection_type:'ethernet',ip_address:'',port:'9100',baud_rate:'9600',supported_format:'ZPL',production_line:'',local_identifier:'' }); await loadPrinters();
+      if (modelAdapterRequired) {
+        await fetch('http://127.0.0.1:17832/api/devices', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ device_id:body.item?.device_id || `printer-profile:${body.item?.id}`, category:'printer', manufacturer:manualPrinter.brand, model:manualPrinter.model, printer_type:manualPrinter.printer_type, adapter_type:manualPrinter.printer_type, protocol:manualPrinter.protocol, connection_type:manualPrinter.connection_type, supported_formats:[manualPrinter.supported_format.toLowerCase()] }) }).catch(()=>null);
+      } else {
+        await fetch('http://127.0.0.1:17832/api/printers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({printer_name:manualPrinter.printer_name,model:manualPrinter.model,connection_type:manualPrinter.connection_type,ip_address:manualPrinter.ip_address,port:Number(manualPrinter.port),baud_rate:Number(manualPrinter.baud_rate),local_identifier:manualPrinter.local_identifier,supported_formats:[manualPrinter.supported_format.toLowerCase()],connection_tested:true,confirmed:true})}).catch(()=>null);
+      }
+      setMessage(modelAdapterRequired ? `Saved ${manualPrinter.printer_name}. Model protocol required; download a print file until a model-specific adapter is installed.` : `Printer profile ${manualPrinter.printer_name} saved after a successful connection test.`); setEditingPrinterId(''); setManualPrinter({ brand:'',model:'',printer_name:'',printer_type:'label',protocol:'',connection_type:'ethernet',ip_address:'',port:'9100',baud_rate:'9600',supported_format:'ZPL',production_line:'',local_identifier:'' }); await loadPrinters();
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not configure printer'); }
     finally { setBusy(false); }
   }
@@ -288,7 +299,7 @@ export default function PrintCenterPage() {
   function editPrinter(item:any) {
     setEditingPrinterId(item.id);
     setShowPrinterSetup(true);
-    setManualPrinter({brand:item.brand || '',model:item.model || '',printer_name:item.printer_name || '',connection_type:item.connection_type || 'ethernet',ip_address:item.ip_address || '',port:String(item.port || 9100),baud_rate:String(item.baud_rate || 9600),supported_format:String(item.supported_formats?.[0] || 'zpl').toUpperCase(),production_line:item.production_line || '',local_identifier:item.local_identifier || ''});
+    setManualPrinter({brand:item.brand || '',model:item.model || '',printer_name:item.printer_name || '',printer_type:item.printer_type || 'label',protocol:item.protocol || '',connection_type:item.connection_type || 'ethernet',ip_address:item.ip_address || '',port:String(item.port || 9100),baud_rate:String(item.baud_rate || 9600),supported_format:String(item.supported_formats?.[0] || 'zpl').toUpperCase(),production_line:item.production_line || '',local_identifier:item.local_identifier || ''});
   }
 
   async function recordDisposition() {
