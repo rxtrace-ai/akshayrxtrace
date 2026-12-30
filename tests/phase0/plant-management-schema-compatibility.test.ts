@@ -90,7 +90,7 @@ describe('Plant Management schema compatibility', () => {
       expect(api).toContain(field);
       expect(ui).toContain(field);
     }
-    expect(api).toMatch(/\.eq\("company_id", resolved\.companyId\)/);
+    expect(api).toMatch(/\.eq\(['"]company_id['"],\s*context\.companyId\)/);
     expect(linesApi).toMatch(/\.eq\(['"]company_id['"],\s*context\.companyId\)/);
     expect(ui).not.toContain('address: form.street_address');
   });

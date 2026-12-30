@@ -16,6 +16,12 @@ vi.mock("@/lib/supabase/server", () => ({
   }),
 }));
 
+vi.mock('@/lib/phase1/auth', () => ({
+  phase1Context: async () => ({ context: { userId: mockState.userId, companyId: 'company-1', isOwner: true, seatRole: null } }),
+  hasPermission: () => true,
+  permissionError: () => Response.json({ error: 'Forbidden' }, { status: 403 }),
+}));
+
 vi.mock("@/lib/supabase/admin", () => ({
   getSupabaseAdmin: () => ({
     from: (table: string) => {

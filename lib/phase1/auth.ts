@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { recordPermissionDenied } from '@/lib/audit';
 import { supabaseServer } from '@/lib/supabase/server';
 import { resolveCompanyForUser } from '@/lib/company/resolve';
 import { verifyDeviceAuthToken } from '@/lib/handset-v2/auth';
@@ -192,9 +193,9 @@ export function canPerformAction(context: Phase1Context, permission: EnterpriseP
 }
 
 export function requirePermission(context: Phase1Context, permission: EnterprisePermission, req?: Request): NextResponse | null {
-  return hasPermission(context, permission)
-    ? null
-    : permissionError('FORBIDDEN', 'Your role does not allow this action.', 403, req);
+  if (hasPermission(context, permission)) return null;
+  void recordPermissionDenied(context, permission, req);
+  return permissionError('FORBIDDEN', 'Your role does not allow this action.', 403, req);
 }
 
 export async function requirePlantAccess(context: Phase1Context, plantId: string | null, req?: Request): Promise<NextResponse | null> {

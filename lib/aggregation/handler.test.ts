@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const mocks=vi.hoisted(()=>({context:vi.fn(),rpc:vi.fn()}));
-vi.mock('@/lib/phase1/auth',()=>({phase1ScanContext:mocks.context}));
-vi.mock('@/lib/supabase/admin',()=>({getSupabaseAdmin:()=>({rpc:mocks.rpc})}));
+const mocks=vi.hoisted(()=>({context:vi.fn(),rpc:vi.fn(),from:vi.fn()}));
+vi.mock('@/lib/phase1/auth',()=>({phase1ScanContext:mocks.context,hasPermission:()=>true,canUseLine:async()=>true}));
+vi.mock('@/lib/supabase/admin',()=>({getSupabaseAdmin:()=>({rpc:mocks.rpc,from:mocks.from})}));
 import { aggregationHandler } from './handler';
-const request=(body: unknown)=>new Request('http://localhost/api/aggregation',{method:'POST',headers:{'idempotency-key':'request-1'},body:JSON.stringify(body)});
+const request=(body: unknown)=>new Request('http://localhost/api/aggregation',{method:'POST',headers:{'idempotency-key':'request-1'},body:JSON.stringify({plant_id:'plant-a',production_line_id:'line-a',...(body as object)})});
 describe('tenant-scoped aggregation routes',()=>{
-  beforeEach(()=>{vi.resetAllMocks();mocks.context.mockResolvedValue({context:{companyId:'verified-company',userId:'actor',isOwner:true,seatRole:null}});mocks.rpc.mockResolvedValue({data:{child_count:1,duplicate:false},error:null});});
+  beforeEach(()=>{vi.resetAllMocks();mocks.context.mockResolvedValue({context:{companyId:'verified-company',userId:'actor',isOwner:true,seatRole:null}});mocks.rpc.mockResolvedValue({data:{child_count:1,duplicate:false},error:null});mocks.from.mockImplementation(()=>{const q:any={update:()=>q,eq:()=>q,then:(resolve:any,reject:any)=>Promise.resolve({data:[],error:null}).then(resolve,reject)};return q;});});
   it('denies unauthenticated callers before database access',async()=>{
     mocks.context.mockResolvedValue({response:new Response('unauthorized',{status:401})});
     expect((await aggregationHandler('unit')(request({box_sscc:'B',unit_serials:['S']}))).status).toBe(401);

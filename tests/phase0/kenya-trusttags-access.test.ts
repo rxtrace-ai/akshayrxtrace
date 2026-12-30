@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { regulatoryExchangeAccess } from '@/lib/regulatory/access';
 
 describe('Kenya / TrustTags role access', () => {
-  it('lets viewers inspect history without downloading or changing records', () => {
+  it('keeps viewers to permitted read-only summaries and hides exchange history', () => {
     expect(regulatoryExchangeAccess('viewer')).toMatchObject({
-      canView: true,
+      canView: false,
       canCreate: false,
       canDownload: false,
       canImport: false,

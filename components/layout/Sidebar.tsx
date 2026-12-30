@@ -4,6 +4,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
+import { useEffect } from "react";
 import {
   LayoutDashboard,
   Package,
@@ -24,6 +25,7 @@ import {
   Globe2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { getPhase44DashboardLinks, PHASE44_DASHBOARD_LINKS } from "@/lib/phase44/dashboard-navigation";
 
 const MENU = [
   { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
@@ -40,9 +42,10 @@ const MENU = [
   { label: "Handsets", path: "/dashboard/handsets", icon: Smartphone },
   { label: "Scan Logs", path: "/dashboard/scans", icon: ScanLine },
   { label: "Regulatory Submissions", path: "/dashboard/reports/regulatory-submissions", icon: Globe2 },
+  { ...PHASE44_DASHBOARD_LINKS[0], icon: FileText },
   { label: "Kenya / TrustTags Exchange", path: "/dashboard/kenya-trusttags", icon: Globe2 },
   { label: "Print Center", path: "/dashboard/operations/print-center", icon: Printer },
-  { label: "Reports", path: "/dashboard/audit", icon: FileText },
+  { ...PHASE44_DASHBOARD_LINKS[1], icon: FileText },
   { label: "Help & Support", path: "/dashboard/help", icon: HelpCircle },
   { label: "Settings", path: "/dashboard/settings", icon: Settings },
 ];
@@ -50,6 +53,16 @@ const MENU = [
 export default function Sidebar() {
   const pathname = usePathname();
   const [collapsed, setCollapsed] = useState(false);
+  const [permissions, setPermissions] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/user/permissions/context', { cache: 'no-store' })
+      .then((response) => response.json())
+      .then((body) => { if (active && Array.isArray(body?.permissions)) setPermissions(body.permissions); })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, []);
 
   return (
     <aside
@@ -85,7 +98,10 @@ export default function Sidebar() {
 
       {/* Navigation */}
       <nav className="flex-1 px-2 py-4 space-y-1 overflow-y-auto">
-        {MENU.map((item) => {
+        {MENU.filter((item) => {
+          const isPhase44Link = PHASE44_DASHBOARD_LINKS.some((link) => link.path === item.path);
+          return !isPhase44Link || getPhase44DashboardLinks(permissions).some((link) => link.path === item.path);
+        }).map((item) => {
           const active = pathname === item.path || pathname?.startsWith(item.path + "/");
           const Icon = item.icon;
           return (

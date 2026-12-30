@@ -61,6 +61,10 @@ class QueryBuilder {
     return this;
   }
 
+  limit(_count: number) {
+    return this;
+  }
+
   async maybeSingle() {
     const rows = this.run();
     return { data: rows[0] ?? null, error: null };
@@ -74,6 +78,7 @@ class QueryBuilder {
   private run() {
     let source: any[] = [];
     if (this.table === "seats") source = db.seats;
+    if (this.table === "companies") source = [{ id: db.companyId, company_name: "RxTrace Co", deleted_at: null }];
     if (this.table === "seat_invitations") source = db.seatInvitations;
     if (this.table === "user_profiles") source = db.userProfiles;
     if (this.table === "seat_plant_assignments") source = db.seatPlantAssignments;
@@ -140,6 +145,7 @@ function createMockClient() {
           company_id: db.companyId,
           email: params.p_email,
           normalized_email: String(params.p_email).toLowerCase(),
+          full_name: params.p_full_name ?? null,
           role: params.p_role,
           status: "pending",
           active: false,
@@ -164,6 +170,10 @@ function createMockClient() {
         db.seatInvitations.push(createdInvitation);
         for (const plantId of params.p_plant_ids || []) {
           db.seatPlantAssignments.push({ company_id: db.companyId, seat_id: seatId, plant_id: plantId, status: "active" });
+        }
+        for (const lineId of params.p_line_ids || []) {
+          const line = db.lines.find((item) => item.id === lineId);
+          if (line) db.seatLineAssignments.push({ company_id: db.companyId, seat_id: seatId, plant_id: line.plant_id, production_line_id: lineId, status: "pending" });
         }
         return {
           data: {
@@ -226,6 +236,7 @@ vi.mock("@/lib/company/resolve", () => ({
   resolveCompanyForUser: async (_client: any, userId: string) => {
     if (userId === "owner-1") return { companyId: db.companyId, isOwner: true, company: { id: db.companyId } };
     if (userId === "invited-1") return { companyId: db.companyId, isOwner: false, company: { id: db.companyId } };
+    if (userId === "operator-1") return { companyId: db.companyId, isOwner: false, company: { id: db.companyId } };
     return null;
   },
 }));
@@ -258,20 +269,20 @@ describe("invite -> profile -> seat integration guard", () => {
     currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
     const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "bad", role: "operator" }) }));
     expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ success: false, error: "Invalid email" });
+    expect(await response.json()).toMatchObject({ success: false, error: { message: "Invalid email" } });
   });
 
   it("maps duplicate and quota failures from the atomic invitation routine", async () => {
     const { POST } = await import("@/app/api/admin/seats/invite/route");
     currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
     rpcFailure = "SEAT_ALREADY_EXISTS";
-    const duplicate = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
+    const duplicate = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in", role: "auditor" }) }));
     expect(duplicate.status).toBe(409);
-    expect(await duplicate.json()).toMatchObject({ error: "Duplicate invitation" });
+    expect(await duplicate.json()).toMatchObject({ error: { message: "Duplicate invitation" } });
     rpcFailure = "SEAT_QUOTA_EXCEEDED";
-    const quota = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
+    const quota = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in", role: "auditor" }) }));
     expect(quota.status).toBe(403);
-    expect(await quota.json()).toMatchObject({ error: "Seat quota exceeded" });
+    expect(await quota.json()).toMatchObject({ error: { message: "Seat quota exceeded" } });
   });
 
   it("checks the authenticated company's remaining seat quota before creating an invitation", async () => {
@@ -279,18 +290,19 @@ describe("invite -> profile -> seat integration guard", () => {
     currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
     entitlementRemaining = 1;
     db.seats.push({ id: "pending-1", company_id: db.companyId, status: "pending" });
-    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
+    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in", role: "auditor" }) }));
     expect(response.status).toBe(403);
-    expect(await response.json()).toMatchObject({ error: "Seat quota exceeded" });
+    expect(await response.json()).toMatchObject({ error: { message: "Seat quota exceeded" } });
     expect(db.seats).toHaveLength(1);
   });
 
   it("denies invitations from users without company seat permission", async () => {
     const { POST } = await import("@/app/api/admin/seats/invite/route");
     currentUser = { id: "operator-1", email: "operator@rxtrace.in" };
+    db.seats.push({ id: "operator-seat", company_id: db.companyId, user_id: "operator-1", role: "operator", status: "active", active: true });
     const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "member@rxtrace.in" }) }));
     expect(response.status).toBe(403);
-    expect(await response.json()).toMatchObject({ error: "Permission denied" });
+    expect(await response.json()).toMatchObject({ error: { message: "Your role cannot invite users." } });
   });
 
   it("creates plant and line assignments when selected", async () => {
@@ -314,7 +326,7 @@ describe("invite -> profile -> seat integration guard", () => {
         body: JSON.stringify({
         full_name: "Member Name",
         email: "member@rxtrace.in",
-        role: "operator",
+        role: "auditor",
       }),
     });
     const inviteRes = await invitePost(inviteReq);
@@ -354,7 +366,7 @@ describe("invite -> profile -> seat integration guard", () => {
     currentUser = { id: "owner-1", email: "owner@rxtrace.in" };
     db.seats.push({ id: "old-seat", company_id: db.companyId, email: "wrong@rxtrace.in", normalized_email: "wrong@rxtrace.in", status: "deactivated", active: false });
     db.seatInvitations.push({ id: "old-invite", seat_id: "old-seat", company_id: db.companyId, email: "wrong@rxtrace.in", status: "revoked" });
-    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "  Corrected@RxTrace.in  " }) }));
+    const response = await POST(new Request("http://localhost/api/admin/seats/invite", { method: "POST", body: JSON.stringify({ email: "  Corrected@RxTrace.in  ", role: "auditor" }) }));
     const payload = await response.json();
     expect(response.status).toBe(200);
     expect(db.seats).toHaveLength(2);

@@ -4,6 +4,7 @@ import PDFDocument from "pdfkit";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { sanitizeFilterToken } from "@/lib/api/filter";
 import { canAccessTraceCode, canUseLine, canUsePlant, getAccessibleTraceCodes, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
+import { handleReportExport } from '@/lib/phase44/export';
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,6 +39,7 @@ export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
 
   const type = searchParams.get("type"); // audit | trace
+  if (type === 'audit') return handleReportExport(req, context, 'audit');
   if (type === 'audit' && !hasPermission(context, 'audit.view')) return apiJson({ error: 'Your role cannot export audit history.' }, { status: 403 });
   if (type === 'trace' && !hasPermission(context, 'export.reports')) return apiJson({ error: 'Your role cannot export traceability reports.' }, { status: 403 });
   const companyId = context.companyId;

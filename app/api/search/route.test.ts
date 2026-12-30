@@ -2,7 +2,14 @@ import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ company: '', query: vi.fn() }));
-vi.mock('@/lib/company/resolve', () => ({ resolveCompanyIdFromRequest: async () => mocks.company || null }));
+vi.mock('@/lib/phase1/auth', () => ({
+  phase1Context: async () => mocks.company
+    ? { context: { userId: 'owner-a', companyId: mocks.company, isOwner: true, seatRole: null } }
+    : { response: Response.json({ error: { code: 'UNAUTHORIZED', message: 'Sign in to continue.' } }, { status: 401 }) },
+  hasPermission: () => true,
+  canAccessTraceCode: async () => true,
+}));
+vi.mock('@/lib/supabase/admin', () => ({ getSupabaseAdmin: () => ({ from: () => { throw new Error('Supabase detail fixture unavailable'); } }) }));
 vi.mock('pg', () => ({ Pool: class { query = mocks.query; } }));
 
 const a = '00000000-0000-4000-8000-000000000001';

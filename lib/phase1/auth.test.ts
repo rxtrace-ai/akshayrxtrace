@@ -4,7 +4,8 @@ import { hasEnterprisePermission, normalizeEnterpriseRole } from './auth';
 describe('enterprise role permissions', () => {
   it('maps legacy roles into the existing enterprise role model', () => {
     expect(normalizeEnterpriseRole('admin')).toBe('company_admin');
-    expect(normalizeEnterpriseRole('viewer')).toBe('auditor');
+    expect(normalizeEnterpriseRole('viewer')).toBe('viewer');
+    expect(normalizeEnterpriseRole('auditor_viewer')).toBe('auditor');
     expect(normalizeEnterpriseRole('line-supervisor')).toBe('line_supervisor');
   });
 

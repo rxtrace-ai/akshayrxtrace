@@ -15,6 +15,7 @@ import { createFreshSerialCandidates } from '@/lib/serial/freshCandidates';
 import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } from '@/lib/user/idempotency';
 import { createCodeGenerationBatch, updateCodeGenerationBatch } from '@/lib/codeGeneration/batches';
 import { gs1DigitalLink } from '@/lib/epcis/v2';
+import { writeAuditEvent } from '@/lib/audit';
 
 const MAX_UNITS_PER_REQUEST = 1000;
 const DB_INSERT_BATCH_SIZE = 1000;
@@ -224,6 +225,15 @@ async function generate(req: Request) {
     const resolvedGtinRaw = typeof masterSnapshot.gtin === 'string' ? masterSnapshot.gtin : '';
 
     if (!resolvedSkuCode || !resolvedBatch || !resolvedExpiry) {
+      const reasonCode = !resolvedBatch ? 'missing_batch' : 'incomplete_sku_master';
+      try {
+        await writeAuditEvent({
+          context, action: `generation.unit.${reasonCode}`, result: 'failed', resourceType: 'generation_attempt',
+          resourceId: unit_sku_master_id.trim(), request: req, requestId: idempotencyKey,
+          plantId: operationalPlantId, productionLineId: operationalLineId,
+          newState: { reason_code: reasonCode }, errorReason: 'The selected SKU Master record is incomplete.',
+        });
+      } catch { console.warn('phase44_generation_validation_audit_failed'); }
       const response = errorResponse(
         'VALIDATION_ERROR',
         'Selected SKU Master record is incomplete. Create a new valid SKU Master record and try again.',
@@ -240,6 +250,15 @@ async function generate(req: Request) {
       const { validateGTIN } = await import('@/lib/gs1/gtin');
       const validation = validateGTIN(gtinForStorage);
       if (!validation.valid || !validation.normalized) {
+        try {
+          await writeAuditEvent({
+            context, action: 'generation.unit.invalid_gtin', result: 'failed', resourceType: 'generation_attempt',
+            resourceId: unit_sku_master_id.trim(), request: req, requestId: idempotencyKey,
+            plantId: operationalPlantId, productionLineId: operationalLineId,
+            newState: { reason_code: 'invalid_gtin', sku_code: normalizedSkuCode },
+            errorReason: 'The selected SKU has an invalid GTIN.',
+          });
+        } catch { console.warn('phase44_generation_validation_audit_failed'); }
         const response = errorResponse('VALIDATION_ERROR', validation.error || 'Invalid GTIN format', 400);
         return NextResponse.json(response.payload, { status: response.status });
       }
@@ -470,6 +489,7 @@ async function generate(req: Request) {
             failedQty: qty,
             meta: {
               source: 'unit_create',
+              reason_code: 'duplicate_serial',
               error: 'Duplicate serial detected after retries',
             },
           });

@@ -8,6 +8,7 @@ import { computeGs1CheckDigit } from '@/app/lib/sscc';
 import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } from '@/lib/user/idempotency';
 import { createCodeGenerationBatch, updateCodeGenerationBatch } from '@/lib/codeGeneration/batches';
 import { phase1Context, hasPermission } from '@/lib/phase1/auth';
+import { recordPermissionDenied } from '@/lib/audit';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -199,7 +200,10 @@ async function generate(req: Request) {
   try {
     const { context, response: authResponse } = await phase1Context(false, req);
     if (!context) return authResponse!;
-    if (!hasPermission(context, 'sscc.generate')) return NextResponse.json({ success: false, error: { code: 'FORBIDDEN', message: 'Your role cannot generate SSCCs.' } }, { status: 403 });
+    if (!hasPermission(context, 'sscc.generate')) {
+      await recordPermissionDenied(context, 'sscc.generate', req);
+      return NextResponse.json({ success: false, error: { code: 'FORBIDDEN', message: 'Your role cannot generate SSCCs.' } }, { status: 403 });
+    }
     const supabase = getSupabaseAdmin();
     const user = { id: context.userId };
     const authCompanyId = context.companyId;

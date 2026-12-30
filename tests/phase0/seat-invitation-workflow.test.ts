@@ -26,25 +26,25 @@ describe("Seat Management invitation workflow", () => {
   it("validates emails, roles, plant and line company scope, permission and seat entitlement", () => {
     expect(route).toContain("EMAIL_PATTERN.test(email)");
     expect(route).toContain("VALID_ROLES.has(role)");
-    expect(route).toContain("Permission denied");
+    expect(route).toContain("Your role cannot invite users.");
     expect(route).toContain("Seat quota exceeded");
     expect(route).toContain("Duplicate invitation");
     expect(route).toContain('admin.rpc("get_company_entitlement_snapshot"');
     expect(route).toContain("resolved.companyId");
-    expect(route).toContain('.eq("company_id", resolved.companyId).in("id", plantIds)');
-    expect(route).toContain('.eq("company_id", resolved.companyId).in("id", lineIds)');
+    expect(route).toContain('.eq("company_id", resolved.companyId).eq(\'status\', \'active\').in("id", plantIds)');
+    expect(route).toContain('.eq("company_id", resolved.companyId).in("id", lineIds).eq("is_active", true)');
     expect(route).toContain('admin.rpc("create_seat_invitation_atomic"');
   });
 
   it("returns the stable invitation response and exposes a readable link after refresh", () => {
-    expect(route).toContain('message: "Invitation sent successfully"');
+    expect(route).toContain('message: deliveryStatus === "sent" ? "Invitation sent successfully"');
     expect(route).toContain("invitationLink,");
     expect(page).toContain("payload.invitationLink || null");
     expect(page).toContain('setSuccess("Invitation sent successfully.")');
     expect(page).toContain("Copy invitation link");
     expect(page).toContain("Resend invitation");
     expect(route).toContain("invitationId: rpcPayload.invitation_id");
-    expect(resendRoute).toContain('admin.rpc("resend_seat_invitation_atomic"');
+    expect(resendRoute).toContain("admin.rpc('resend_seat_invitation_atomic'");
     expect(page).toContain("await fetchData();\n      setModalOpen(false);");
     expect(page).toContain("readableApiError(payload,");
     expect(readableApiError({ error: { message: "Seat quota exceeded" } })).toBe("Seat quota exceeded");

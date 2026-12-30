@@ -48,7 +48,7 @@ describe('report authentication and tenant boundary', () => {
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('Level,Code,Parent Level,Parent Code');
     expect(mocks.rpc).toHaveBeenCalledWith('full_trace_hierarchy', { p_company_id: 'company-a', p_code: 'BUNIT' });
-    expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ companyId: 'company-a', actor: 'owner-a@example.test' }));
+    expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ companyId: 'company-a', actor: 'owner-a' }));
   });
   it('recall scopes unit and pallet reads and cannot spoof the audit actor', async () => {
     const response = await recall(new Request('http://localhost/api/reports/recall?batch=B&pallet=BP&company_id=company-b', {
@@ -59,6 +59,6 @@ describe('report authentication and tenant boundary', () => {
     const tenantQueries = mocks.queries.filter(q => q.table !== 'companies');
     expect(tenantQueries.map(q => q.table)).toEqual(['labels_units', 'packaging_hierarchy']);
     for (const q of tenantQueries) expect(q.filters.company_id).toBe('company-a');
-    expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ companyId: 'company-a', actor: 'owner-a@example.test' }));
+    expect(mocks.audit).toHaveBeenCalledWith(expect.objectContaining({ companyId: 'company-a', actor: 'owner-a' }));
   });
 });

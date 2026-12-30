@@ -7,49 +7,29 @@ const mockState = vi.hoisted(() => ({
   auditCalls: [] as any[],
 }));
 
-vi.mock("@/lib/billing/userSubscriptionAuth", () => ({
-  requireOwnerContext: async () => {
-    if (!mockState.ownerOk) {
-      return {
-        ok: false,
-        response: new Response(JSON.stringify({ error: "Forbidden" }), {
-          status: 403,
-          headers: { "Content-Type": "application/json" },
-        }),
+vi.mock('@/lib/phase1/auth', () => ({
+  phase1Context: async () => ({ context: {
+    userId: 'owner-1', companyId: 'company-1', isOwner: mockState.ownerOk,
+    seatRole: mockState.ownerOk ? null : 'viewer',
+  } }),
+  hasPermission: (_context: unknown, permission: string) => mockState.ownerOk && permission === 'regulatory.manage',
+  permissionError: (_code: string, message: string, status: number) => Response.json({ error: message }, { status }),
+}));
+
+vi.mock('@/lib/supabase/admin', () => ({
+  getSupabaseAdmin: () => ({
+    from: (table: string) => {
+      if (table !== 'companies') throw new Error(`Unexpected table ${table}`);
+      const query: any = {
+        select: () => query,
+        eq: () => query,
+        maybeSingle: async () => ({ data: { erp_ingestion_mode: mockState.currentMode }, error: null }),
+        update: (payload: any) => { mockState.updatedMode = payload.erp_ingestion_mode; return query; },
+        then: (resolve: any, reject: any) => Promise.resolve({ error: null }).then(resolve, reject),
       };
-    }
-
-    const supabase: any = {
-      from: (table: string) => {
-        if (table !== "companies") throw new Error(`Unexpected table ${table}`);
-        return {
-          select: () => ({
-            eq: () => ({
-              maybeSingle: async () => ({
-                data: { erp_ingestion_mode: mockState.currentMode },
-                error: null,
-              }),
-            }),
-          }),
-          update: (payload: any) => {
-            mockState.updatedMode = payload.erp_ingestion_mode;
-            return {
-              eq: async () => ({ error: null }),
-            };
-          },
-        };
-      },
-    };
-
-    return {
-      ok: true,
-      userId: "owner-1",
-      companyId: "company-1",
-      companyName: "RxTrace Co",
-      userEmail: "owner@rxtrace.in",
-      supabase,
-    };
-  },
+      return query;
+    },
+  }),
 }));
 
 vi.mock("@/lib/audit", () => ({
@@ -85,8 +65,7 @@ describe("ERP ingestion mode route", () => {
     const res = await POST(req);
     const json = await res.json();
     expect(res.status).toBe(400);
-    expect(json.error.code).toBe("REQUEST_FAILED");
-    expect(json.error.message).toBe("Invalid ERP ingestion mode");
+    expect(json.error).toMatchObject({ code: "REQUEST_FAILED", message: "Invalid ERP ingestion mode" });
     expect(mockState.updatedMode).toBeNull();
   });
 

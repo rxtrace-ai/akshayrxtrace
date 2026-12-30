@@ -1,43 +1,52 @@
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { NextResponse } from "next/server";
-import { canUseLine, canUsePlant, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
+import { NextResponse } from 'next/server';
+import { phase1Context } from '@/lib/phase1/auth';
+import { recordPermissionDenied } from '@/lib/audit';
+import {
+  canViewAudit,
+  loadAuditPage,
+  parseReportFilters,
+  ReportRequestError,
+  resolveAuditScope,
+} from '@/lib/phase44/reporting';
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
-export async function GET(req: Request) {
-  const { context, response } = await phase1Context(false, req);
+function requestId(request: Request): string {
+  const supplied = request.headers.get('x-request-id')?.trim() || '';
+  return supplied && supplied.length <= 128 && /^[a-zA-Z0-9._:/-]+$/.test(supplied) ? supplied : crypto.randomUUID();
+}
+
+export async function GET(request: Request) {
+  const id = requestId(request);
+  const { context, response } = await phase1Context(false, request);
   if (!context) return response!;
-  if (!hasPermission(context, 'audit.view')) return NextResponse.json({ error: { code: 'FORBIDDEN', message: 'Your role cannot view audit history.', request_id: crypto.randomUUID() } }, { status: 403 });
-  const supabase = getSupabaseAdmin();
-  const { searchParams } = new URL(req.url);
-
-  let query = supabase
-    .from("audit_logs")
-    .select("*")
-    .eq("company_id", context.companyId)
-    .order("created_at", { ascending: false });
-
-  if (searchParams.get("action"))
-    query = query.eq("action", searchParams.get("action"));
-
-  if (searchParams.get("status"))
-    query = query.eq("status", searchParams.get("status"));
-
-  if (searchParams.get("from"))
-    query = query.gte("created_at", searchParams.get("from"));
-
-  if (searchParams.get("to"))
-    query = query.lte("created_at", searchParams.get("to"));
-
-  const { data, error } = await query.limit(5000);
-  if (error) return NextResponse.json({ error: { code: 'UNAVAILABLE', message: 'Unable to load audit history.', request_id: crypto.randomUUID() } }, { status: 500 });
-  if (getCurrentUserRole(context) === 'company_admin') return Response.json(data || []);
-  const visible = [];
-  for (const row of data || []) {
-    const plantId = row.metadata?.plant_id || row.metadata?.plantId || null;
-    const lineId = row.metadata?.production_line_id || row.metadata?.productionLineId || null;
-    if (plantId && await canUsePlant(context, String(plantId)) && (!lineId || await canUseLine(context, String(plantId), String(lineId)))) visible.push(row);
+  if (!canViewAudit(context)) {
+    await recordPermissionDenied(context, 'audit.view', request);
+    return NextResponse.json({ success: false, error: 'Your role cannot view audit history.', error_code: 'FORBIDDEN', request_id: id }, { status: 403, headers: { 'x-request-id': id } });
   }
-  return Response.json(visible);
+
+  try {
+    const params = new URL(request.url).searchParams;
+    const filters = parseReportFilters(params);
+    const page = Math.max(1, Math.min(Number(params.get('page') || 1) || 1, 10000));
+    const pageSize = Math.max(1, Math.min(Number(params.get('page_size') || 25) || 25, 100));
+    const sort = params.get('sort') === 'asc' ? 'asc' : 'desc';
+    const scope = await resolveAuditScope(context);
+    const result = await loadAuditPage({ context, scope, filters, page, pageSize, sort });
+    return NextResponse.json({
+      success: true,
+      ...result,
+      page,
+      page_size: pageSize,
+      total_pages: Math.ceil(result.total / pageSize),
+      filters,
+      scope: { role: scope.role, whole_company: scope.wholeCompany, plant_ids: scope.wholeCompany ? [] : scope.plantIds, line_ids: scope.wholeCompany ? [] : scope.lineIds },
+    }, { headers: { 'x-request-id': id } });
+  } catch (error) {
+    if (error instanceof ReportRequestError) {
+      return NextResponse.json({ success: false, error: error.message, error_code: error.code, request_id: id }, { status: error.status, headers: { 'x-request-id': id } });
+    }
+    return NextResponse.json({ success: false, error: 'Unable to load activity right now. Please retry.', error_code: 'AUDIT_ACTIVITY_LOAD_FAILED', request_id: id }, { status: 500, headers: { 'x-request-id': id } });
+  }
 }

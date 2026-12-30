@@ -1,9 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ db: { from: vi.fn() }, user: 'user-a', company: 'company-a', reconcile: vi.fn() }));
 vi.mock('@/lib/supabase/admin', () => ({ getSupabaseAdmin: () => mocks.db }));
+vi.mock('@/lib/phase1/auth', () => ({
+  phase1Context: async () => ({ context: { userId: mocks.user, companyId: mocks.company, isOwner: true, seatRole: null } }),
+  hasPermission: () => true,
+  canUseLine: async () => true,
+  permissionError: () => Response.json({ error: 'Forbidden' }, { status: 403 }),
+}));
 vi.mock('@/lib/codeGeneration/reconcile', () => ({ reconcileUnitAttempt: mocks.reconcile }));
-vi.mock('@/lib/supabase/server', () => ({ supabaseServer: async () => ({ auth: { getUser: async () => ({ data: { user: { id: mocks.user } }, error: null }) } }) }));
-vi.mock('@/lib/company/resolve', () => ({ resolveCompanyIdFromRequest: async () => mocks.company }));
 import { generationOperation } from './operation';
 
 let rows: Map<string, any>;
@@ -11,7 +15,7 @@ let failSave: boolean;
 beforeEach(() => {
   rows = new Map(); failSave = false; mocks.user = 'user-a'; mocks.company = 'company-a';
   mocks.reconcile.mockReset().mockResolvedValue({ kind: 'retry' });
-  mocks.db.from.mockImplementation(() => {
+  mocks.db.from.mockImplementation((table: string) => {
     let action = 'read'; let payload: any; const filters: Record<string, any> = {};
     const finish = async () => {
       if (action === 'insert') {
@@ -32,12 +36,14 @@ beforeEach(() => {
       update: (p: any) => { action = 'update'; payload = p; return q; },
       select: () => q, eq: (k: string, v: any) => { filters[k] = v; return q; },
       is: (k: string, v: any) => { filters[k] = v; return q; },
+      in: (k: string, v: any[]) => { filters[k] = v; return q; },
+      then: (resolve: any, reject: any) => Promise.resolve(table === 'generation_operations' ? finish() : { data: [], error: null }).then(resolve, reject),
       single: finish, maybeSingle: finish,
     };
     return q;
   });
 });
-const request = (key = 'request-1', body: any = { quantity: 2 }) => new Request('http://localhost/api/unit/create', {
+const request = (key = 'request-1', body: any = { quantity: 2, plant_id: 'plant-a', production_line_id: 'line-a' }) => new Request('http://localhost/api/unit/create', {
   method: 'POST', headers: key ? { 'Idempotency-Key': key } : {}, body: JSON.stringify(body),
 });
 describe('generation operation claims', () => {
@@ -48,7 +54,7 @@ describe('generation operation claims', () => {
   });
   it('replays the original success without generating again', async () => {
     const generate = vi.fn(async (req: Request) => {
-      expect(await req.json()).toEqual({ quantity: 2 });
+      expect(await req.json()).toEqual({ quantity: 2, plant_id: 'plant-a', production_line_id: 'line-a' });
       expect(req.headers.get('Idempotency-Key')).toBe('request-1');
       return Response.json({ serials: ['a','b'] });
     });
@@ -89,7 +95,7 @@ describe('generation operation claims', () => {
     const generate = vi.fn(async () => Response.json({ ok: true }));
     const post = generationOperation('unit_create', generate);
     await post(request());
-    expect((await post(request('request-1', { quantity: 3 }))).status).toBe(409);
+    expect((await post(request('request-1', { quantity: 3, plant_id: 'plant-a', production_line_id: 'line-a' }))).status).toBe(409);
     expect((await generationOperation('sscc_generate', generate)(request())).status).toBe(409);
     mocks.user = 'user-b'; expect((await post(request())).status).toBe(409);
     mocks.company = 'company-b'; expect((await post(request())).status).toBe(200);
@@ -123,7 +129,7 @@ describe('generation operation claims', () => {
   });
   it('does not reuse a failed request ID after a verified no-side-effect result', async () => {
     const key = '875d16c6-87d6-4c70-960f-ef5e1fdc694d';
-    const body = { request_id: key, unit_sku_master_id: 'sku-1', quantity: 1, code_type: 'DATAMATRIX', compliance_ack: true, compliance_profile: 'universal' };
+    const body = { request_id: key, unit_sku_master_id: 'sku-1', quantity: 1, code_type: 'DATAMATRIX', compliance_ack: true, compliance_profile: 'universal', plant_id: 'plant-a', production_line_id: 'line-a' };
     rows.set(`company-a:${key}`, {
       id: '5e2bd19e-74eb-4059-9d60-37e09aaf8ebd', company_id: 'company-a', actor_id: 'user-a',
       endpoint: 'unit_create', request_id: key,
@@ -156,7 +162,7 @@ describe('generation operation claims', () => {
     const key = '875d16c6-87d6-4c70-960f-ef5e1fdc694d';
     rows.set(`company-a:${key}`, {
       id: '5e2bd19e-74eb-4059-9d60-37e09aaf8ebd', company_id: 'company-a', actor_id: 'user-a',
-      endpoint: 'unit_create', request_id: key, request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2 }),
+      endpoint: 'unit_create', request_id: key, request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2, plant_id: 'plant-a', production_line_id: 'line-a' }),
       state: 'processing', created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
       response_status: null, response_json: null,
     });
@@ -174,7 +180,7 @@ describe('generation operation claims', () => {
     const key = 'request-1';
     rows.set('company-a:request-1', {
       id: 'old', company_id: 'company-a', actor_id: 'user-a', endpoint: 'unit_create', request_id: key,
-      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2 }),
+      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2, plant_id: 'plant-a', production_line_id: 'line-a' }),
       state: 'processing', created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
     });
     let release!: () => void;
@@ -193,7 +199,7 @@ describe('generation operation claims', () => {
     const post = generationOperation('unit_create', generate);
     rows.set('company-a:request-1', {
       id: 'old', company_id: 'company-a', actor_id: 'user-a', endpoint: 'unit_create', request_id: 'request-1',
-      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2 }), state: 'processing',
+      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2, plant_id: 'plant-a', production_line_id: 'line-a' }), state: 'processing',
       created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
     });
     mocks.reconcile.mockResolvedValueOnce({ kind: 'complete', status: 200, payload: { success: true, items: [{ serial: 'old' }] } });
@@ -207,7 +213,7 @@ describe('generation operation claims', () => {
     const post = generationOperation('unit_create', generate);
     rows.set('company-a:request-1', {
       id: 'old', company_id: 'company-a', actor_id: 'user-a', endpoint: 'unit_create', request_id: 'request-1',
-      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2 }), state: 'processing',
+      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody({ quantity: 2, plant_id: 'plant-a', production_line_id: 'line-a' }), state: 'processing',
       created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
     });
     mocks.reconcile.mockResolvedValue({ kind: 'uncertain' });
@@ -216,7 +222,7 @@ describe('generation operation claims', () => {
   });
   it('rejects a payload request ID that differs from the header', async () => {
     const generate = vi.fn();
-    const response = await generationOperation('unit_create', generate)(request('request-1', { request_id: 'request-2' }));
+    const response = await generationOperation('unit_create', generate)(request('request-1', { request_id: 'request-2', plant_id: 'plant-a', production_line_id: 'line-a' }));
     expect(response.status).toBe(400);
     expect((await response.json()).request_id).toBe('request-1');
     expect(generate).not.toHaveBeenCalled();

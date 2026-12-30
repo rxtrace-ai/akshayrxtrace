@@ -30,8 +30,9 @@ describe('Phase 4.1 enterprise UI and authorization wiring', () => {
     expect(page).toContain('Company Admin');
     expect(page).toContain('Plant Manager');
     expect(page).toContain('Line Supervisor');
-    expect(page).toContain('Auditor / Viewer');
-    expect(page).toContain('seat.assigned_plants.some((plant) => plant.id === line.plant_id)');
+    expect(page).toContain('<option value="auditor">Auditor</option>');
+    expect(page).toContain('<option value="viewer">Viewer</option>');
+    expect(page).toContain('seat.assigned_plants.find((plant) => plant.id === line.plant_id)?.name');
   });
 
   it('checks role and tenant/plant scope in line and assignment APIs', () => {
