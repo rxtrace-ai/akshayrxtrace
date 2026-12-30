@@ -59,9 +59,18 @@ export async function handleReportExport(request: Request, context: Phase1Contex
       user_id: filters.actorId || null,
       role: filters.role || null,
       action: filters.action || null,
+      action_group: filters.actionGroup || null,
+      sku: filters.sku || null,
+      batch: filters.batch || null,
+      serial: filters.serial || null,
+      sscc: filters.sscc || null,
+      shipment_number: filters.shipmentNumber || null,
       resource_type: filters.resourceType || null,
+      resource_id: filters.resourceId || null,
       status: filters.status || null,
       request_id: filters.requestId || null,
+      event_type: filters.eventType || null,
+      database_operation: filters.databaseOperation || null,
       search: filters.query || null,
     };
     const auditExport = async () => writeAuditEvent({

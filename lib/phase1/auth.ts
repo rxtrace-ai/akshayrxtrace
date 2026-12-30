@@ -15,6 +15,8 @@ export type Phase1Context = {
   companyId: string;
   isOwner: boolean;
   seatRole: string | null;
+  actorName?: string | null;
+  actorEmail?: string | null;
   seatId?: string;
   handsetId?: string;
   handsetPlantId?: string | null;
@@ -55,7 +57,7 @@ export function permissionError(code: string, message: string, status: number, r
 }
 
 export async function phase1Context(ownerOnly = false, req?: Request): Promise<{ context?: Phase1Context; response?: NextResponse }> {
-  let user: { id: string } | null = null;
+  let user: { id: string; email?: string; user_metadata?: Record<string, unknown> } | null = null;
   let authError: unknown = null;
   const authorization = req?.headers.get('authorization');
   if (authorization?.startsWith('Bearer ')) {
@@ -76,13 +78,26 @@ export async function phase1Context(ownerOnly = false, req?: Request): Promise<{
   if (ownerOnly && !resolved.isOwner) return { response: permissionError('FORBIDDEN', 'Company Admin access is required.', 403, req) };
   let seatRole: string | null = null;
   let seatId: string | undefined;
+  let seatName: string | null = null;
+  let seatEmail: string | null = null;
   if (!resolved.isOwner) {
-    const { data: seat } = await admin.from('seats').select('id,role').eq('company_id', resolved.companyId).eq('user_id', user.id).eq('status', 'active').eq('active', true).maybeSingle();
+    const { data: seat } = await admin.from('seats').select('id,role,full_name,email').eq('company_id', resolved.companyId).eq('user_id', user.id).eq('status', 'active').eq('active', true).maybeSingle();
     seatRole = String(seat?.role || '').toLowerCase() || null;
     seatId = seat?.id || undefined;
+    seatName = typeof seat?.full_name === 'string' ? seat.full_name.trim() || null : null;
+    seatEmail = typeof seat?.email === 'string' ? seat.email.trim() || null : null;
     if (!seatId || !normalizeEnterpriseRole(seatRole)) return { response: permissionError('FORBIDDEN', 'Your company seat is inactive or does not have an assigned role.', 403, req) };
   }
-  return { context: { userId: user.id, companyId: resolved.companyId, isOwner: resolved.isOwner, seatRole, seatId } };
+  const metadata = user.user_metadata || {};
+  let actorName: string | null = [metadata.full_name, metadata.name, metadata.display_name].find((value) => typeof value === 'string' && value.trim()) as string | undefined || null;
+  actorName = actorName?.trim() || seatName;
+  let actorEmail = (typeof user.email === 'string' ? user.email.trim() || null : null) || seatEmail;
+  if (!actorName || !actorEmail) {
+    const { data: profile } = await admin.from('user_profiles').select('full_name,email').eq('user_id', user.id).maybeSingle();
+    actorName = actorName || (typeof profile?.full_name === 'string' ? profile.full_name.trim() || null : null);
+    actorEmail = actorEmail || (typeof profile?.email === 'string' ? profile.email.trim() || null : null);
+  }
+  return { context: { userId: user.id, companyId: resolved.companyId, isOwner: resolved.isOwner, seatRole, actorName: actorName || null, actorEmail, seatId } };
 }
 
 export async function phase1ScanContext(req: Request): Promise<{ context?: Phase1Context; response?: NextResponse }> {

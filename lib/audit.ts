@@ -5,6 +5,8 @@ type AuditContext = {
   userId: string;
   isOwner: boolean;
   seatRole: string | null;
+  actorName?: string | null;
+  actorEmail?: string | null;
 };
 
 type AuditEventInput = {
@@ -58,12 +60,15 @@ export async function writeAuditEvent(input: AuditEventInput): Promise<string> {
   if (!companyId || !actorUserId) throw new Error('Audit event could not be recorded.');
 
   const resourceId = typeof input.resourceId === 'string' ? input.resourceId.slice(0, 256) : null;
+  const actorRole = roleFor(input.context);
+  const actorName = typeof input.context.actorName === 'string' ? input.context.actorName.trim() || null : null;
+  const actorEmail = typeof input.context.actorEmail === 'string' ? input.context.actorEmail.trim() || null : null;
   const searchText = [input.action, input.resourceType, resourceId].filter(Boolean).join(' ').slice(0, 1024);
   const { error } = await getSupabaseAdmin().from('phase44_audit_events').insert({
     company_id: companyId,
-    actor: actorUserId,
+    actor: actorName || actorUserId,
     actor_user_id: actorUserId,
-    actor_role: roleFor(input.context),
+    actor_role: actorRole,
     action: input.action.slice(0, 160),
     status: input.result,
     integration_system: input.integrationSystem?.slice(0, 120) || null,
@@ -75,7 +80,13 @@ export async function writeAuditEvent(input: AuditEventInput): Promise<string> {
     previous_state: input.previousState || null,
     new_state: input.newState || null,
     error_reason: input.errorReason?.slice(0, 240) || null,
-    metadata: input.metadata || {},
+    metadata: {
+      ...(input.metadata || {}),
+      actor_user_id: actorUserId,
+      actor_name: actorName,
+      actor_role: actorRole,
+      actor_email: actorEmail,
+    },
     device_metadata: requestDeviceMetadata(input.request),
     search_text: searchText,
   });
@@ -124,12 +135,17 @@ export async function writeAuditLog({
   const requestId = typeof requestIdValue === 'string' && requestIdValue.length <= 128 ? requestIdValue : null;
   const admin = getSupabaseAdmin();
   let actorRole = typeof metadata?.actor_role === 'string' ? metadata.actor_role.slice(0, 80) : null;
-  if (!actorRole && actorId) {
-    const [{ data: company }, { data: seat }] = await Promise.all([
+  let actorName: string | null = typeof metadata?.actor_name === 'string' ? metadata.actor_name.slice(0, 160) : null;
+  let actorEmail: string | null = typeof metadata?.actor_email === 'string' ? metadata.actor_email.slice(0, 254) : null;
+  if (actorId && (!actorRole || !actorName || !actorEmail)) {
+    const [{ data: company }, { data: seat }, { data: profile }] = await Promise.all([
       admin.from('companies').select('user_id').eq('id', companyId).maybeSingle(),
-      admin.from('seats').select('role').eq('company_id', companyId).eq('user_id', actorId).eq('status', 'active').eq('active', true).maybeSingle(),
+      admin.from('seats').select('role,full_name,email').eq('company_id', companyId).eq('user_id', actorId).eq('status', 'active').eq('active', true).maybeSingle(),
+      admin.from('user_profiles').select('full_name,email').eq('user_id', actorId).maybeSingle(),
     ]);
-    actorRole = company?.user_id === actorId ? 'company_admin' : seat?.role || null;
+    actorRole = actorRole || (company?.user_id === actorId ? 'company_admin' : seat?.role || null);
+    actorName = actorName || seat?.full_name || profile?.full_name || null;
+    actorEmail = actorEmail || seat?.email || profile?.email || null;
   }
   const resourceType = typeof metadata?.resource_type === 'string'
     ? metadata.resource_type
@@ -137,7 +153,7 @@ export async function writeAuditLog({
   const resourceIdValue = metadata?.resource_id || metadata?.erp_import_session_id;
   const { error } = await admin.from('phase44_audit_events').insert({
     company_id: companyId,
-    actor,
+    actor: actorName || (actorId || actor),
     actor_user_id: actorId,
     actor_role: actorRole,
     action,
@@ -151,7 +167,13 @@ export async function writeAuditLog({
     previous_state: metadata?.previous_state || metadata?.before_state || null,
     new_state: metadata?.new_state || metadata?.after_state || null,
     error_reason: status === 'failed' && typeof metadata?.error_code === 'string' ? metadata.error_code.slice(0, 240) : null,
-    metadata: metadata || {},
+    metadata: {
+      ...(metadata || {}),
+      actor_user_id: actorId,
+      actor_name: actorName,
+      actor_role: actorRole,
+      actor_email: actorEmail,
+    },
     device_metadata: {},
     search_text: [action, metadata?.resource_type, metadata?.resource_id, integrationSystem].filter(Boolean).join(' ').slice(0, 1024),
   });

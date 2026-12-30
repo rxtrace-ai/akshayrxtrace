@@ -18,11 +18,20 @@ export type ReportFilters = {
   from: string;
   to: string;
   action: string;
+  sku: string;
+  batch: string;
+  serial: string;
+  sscc: string;
+  shipmentNumber: string;
+  actionGroup: string;
   resourceType: string;
+  resourceId: string;
   actorId: string;
   role: string;
   status: 'success' | 'failed' | '';
   requestId: string;
+  eventType: string;
+  databaseOperation: string;
   query: string;
   companyId: string;
   plantId: string;
@@ -59,6 +68,13 @@ function boundedText(value: string | null, max: number): string {
   return (value || '').trim().slice(0, max);
 }
 
+function searchValue(params: URLSearchParams, key: string): string {
+  const rawValue = boundedText(params.get(key), 120);
+  const value = rawValue.replace(/[(),.*%\\]/g, '').trim();
+  if (rawValue && !value) throw new ReportRequestError('Enter a valid product, batch, serial, SSCC, or shipment value.');
+  return value;
+}
+
 export function parseReportFilters(params: URLSearchParams, now = new Date()): ReportFilters {
   const defaultFrom = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
   const fromValue = params.get('from') || defaultFrom;
@@ -70,23 +86,34 @@ export function parseReportFilters(params: URLSearchParams, now = new Date()): R
   if (new Date(to).getTime() - new Date(from).getTime() > 90 * 24 * 60 * 60 * 1000) {
     throw new ReportRequestError('Choose a date range of 90 days or less.');
   }
-  const rawQuery = boundedText(params.get('q'), 120);
-  const query = rawQuery.replace(/[(),.*%\\]/g, '').trim();
-  if (rawQuery && !query) throw new ReportRequestError('Enter a SKU, batch, serial, SSCC, or shipment value to search.');
+  const query = searchValue(params, 'q');
   const status = boundedText(params.get('status'), 20).toLowerCase();
   if (status && status !== 'success' && status !== 'failed') throw new ReportRequestError('Choose success or failure for the result filter.');
   const role = boundedText(params.get('role'), 80).toLowerCase();
   if (role && !['company_admin', 'plant_manager', 'line_supervisor', 'operator', 'auditor', 'viewer'].includes(role)) {
     throw new ReportRequestError('Choose a valid role filter.');
   }
+  const databaseOperation = boundedText(params.get('database_operation'), 12).toUpperCase();
+  if (databaseOperation && !['INSERT', 'UPDATE', 'DELETE'].includes(databaseOperation)) {
+    throw new ReportRequestError('Choose a valid database operation.');
+  }
   return {
     from, to,
     action: boundedText(params.get('action'), 160),
+    sku: searchValue(params, 'sku'),
+    batch: searchValue(params, 'batch'),
+    serial: searchValue(params, 'serial'),
+    sscc: searchValue(params, 'sscc'),
+    shipmentNumber: searchValue(params, 'shipment_number'),
+    actionGroup: boundedText(params.get('action_group'), 40).toLowerCase(),
     resourceType: boundedText(params.get('resource_type'), 120),
+    resourceId: boundedText(params.get('resource_id'), 256),
     actorId: boundedText(params.get('user_id'), 80),
     role,
     status: status as ReportFilters['status'],
     requestId: boundedText(params.get('request_id'), 128),
+    eventType: boundedText(params.get('event_type'), 120),
+    databaseOperation,
     query,
     companyId: boundedText(params.get('company_id'), 80),
     plantId: boundedText(params.get('plant_id'), 80),
@@ -159,11 +186,30 @@ export function buildAuditQuery(
   const report = options.report || filters.report;
   query = applyReportCategory(query, report);
   if (filters.action) query = query.eq('action', filters.action);
+  const actionGroupPrefixes: Record<string, string> = {
+    generation: 'generation.', aggregation: 'aggregation.', shipment: 'shipment.', printing: 'printing.',
+    regulatory: 'regulatory.', erp: 'erp.', user: 'user.', security: 'permission.',
+  };
+  if (filters.actionGroup) {
+    const prefix = actionGroupPrefixes[filters.actionGroup];
+    if (!prefix) throw new ReportRequestError('Choose a supported action group.');
+    query = query.ilike('action', `${prefix}%`);
+  }
+  if (filters.sku) query = query.or(`search_text.ilike.%${filters.sku}%,metadata->>sku_code.eq.${filters.sku}`);
+  if (filters.batch) query = query.or(`search_text.ilike.%${filters.batch}%,metadata->>batch.eq.${filters.batch}`);
+  if (filters.serial) query = query.or([`search_text.ilike.%${filters.serial}%`, `resource_id.eq.${filters.serial}`, `metadata->>serial.eq.${filters.serial}`, ...searchResourceIds.map((id) => `resource_id.eq.${id}`)].join(','));
+  if (filters.sscc) query = query.or([`search_text.ilike.%${filters.sscc}%`, `resource_id.eq.${filters.sscc}`, `metadata->>sscc.eq.${filters.sscc}`, ...searchResourceIds.map((id) => `resource_id.eq.${id}`)].join(','));
+  if (filters.shipmentNumber) query = query.or(`search_text.ilike.%${filters.shipmentNumber}%,metadata->>shipment_number.eq.${filters.shipmentNumber}`);
   if (filters.resourceType) query = query.eq('resource_type', filters.resourceType);
+  if (filters.resourceId) query = query.eq('resource_id', filters.resourceId);
   if (filters.actorId) query = query.eq('actor_user_id', filters.actorId);
   if (filters.role) query = query.eq('actor_role', filters.role);
   if (filters.status) query = query.eq('status', filters.status);
   if (filters.requestId) query = query.eq('request_id', filters.requestId);
+  if (filters.eventType) query = query.filter('metadata->>event_type', 'eq', filters.eventType);
+  if (filters.databaseOperation === 'INSERT') query = query.is('previous_state', null).not('new_state', 'is', null);
+  if (filters.databaseOperation === 'UPDATE') query = query.not('previous_state', 'is', null).not('new_state', 'is', null);
+  if (filters.databaseOperation === 'DELETE') query = query.not('previous_state', 'is', null).is('new_state', null);
   if (filters.query) {
     const searchTerms = [`resource_id.ilike.%${filters.query}%`, `search_text.ilike.%${filters.query}%`, ...searchResourceIds.map((id) => `resource_id.eq.${id}`)];
     query = query.or(searchTerms.join(','));
@@ -220,7 +266,7 @@ export async function loadAuditPage(params: {
   report?: string;
 }) {
   const offset = (params.page - 1) * params.pageSize;
-  const searchIds = await findSearchResourceIds(params.context.companyId, params.filters.query);
+  const searchIds = await findSearchResourceIds(params.context.companyId, [params.filters.query, params.filters.serial, params.filters.sscc]);
   const query = buildAuditQuery(params.filters, params.context, params.scope, { count: true, report: params.report }, searchIds)
     .order('created_at', { ascending: params.sort === 'asc' })
     .order('id', { ascending: params.sort === 'asc' })
@@ -246,7 +292,7 @@ export async function loadReportRows(params: {
   filters: ReportFilters;
   report: string;
 }) {
-  const searchIds = await findSearchResourceIds(params.context.companyId, params.filters.query);
+  const searchIds = await findSearchResourceIds(params.context.companyId, [params.filters.query, params.filters.serial, params.filters.sscc]);
   const query = buildAuditQuery(params.filters, params.context, params.scope, { count: true, report: params.report }, searchIds)
     .order('created_at', { ascending: false }).order('id', { ascending: false }).range(0, 4999);
   const { data, count, error } = await query;
@@ -255,15 +301,16 @@ export async function loadReportRows(params: {
   return (data || []).map(shapeAuditRow);
 }
 
-async function findSearchResourceIds(companyId: string, value: string): Promise<string[]> {
-  if (!value) return [];
+async function findSearchResourceIds(companyId: string, values: string[]): Promise<string[]> {
+  const uniqueValues = [...new Set(values.filter(Boolean))];
+  if (!uniqueValues.length) return [];
   const admin = getSupabaseAdmin();
-  const lookups = await Promise.all([
+  const lookups = await Promise.all(uniqueValues.flatMap((value) => [
     admin.from('labels_units').select('generation_batch_id').eq('company_id', companyId).eq('serial', value).maybeSingle(),
     admin.from('boxes').select('generation_batch_id').eq('company_id', companyId).eq('sscc', value).maybeSingle(),
     admin.from('cartons').select('generation_batch_id').eq('company_id', companyId).eq('sscc', value).maybeSingle(),
     admin.from('pallets').select('generation_batch_id').eq('company_id', companyId).eq('sscc', value).maybeSingle(),
-  ]);
+  ]));
   return [...new Set(lookups.map((result) => result.data?.generation_batch_id).filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)))];
 }
 
