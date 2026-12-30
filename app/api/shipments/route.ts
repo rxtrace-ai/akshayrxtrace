@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { phase1Context, canUsePlant, canUseLine, hasPermission, getCurrentUserRole, canAccessGenerationBatch } from '@/lib/phase1/auth';
 import { isEveryPalletHierarchyComplete, isShipmentHierarchyComplete } from '@/lib/traceability/shipment';
+import { resolveOperationalContext } from '@/lib/phase1/operationalContext';
 
 export const runtime = 'nodejs';
 
@@ -48,9 +49,17 @@ export async function GET(req: Request) {
   const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'shipment.create')) return NextResponse.json({ success: false, errors: ['Your role cannot view shipment records.'] }, { status: 403 });
-  const { data, error } = await getSupabaseAdmin().from('shipments')
+  const params = new URL(req.url).searchParams;
+  const selectedPlantId = params.get('plant_id');
+  const selectedLineId = params.get('production_line_id');
+  if (selectedPlantId && !await canUsePlant(context, selectedPlantId)) return NextResponse.json({ success: false, errors: ['You do not have access to this plant.'] }, { status: 403 });
+  if (selectedLineId && (!selectedPlantId || !await canUseLine(context, selectedPlantId, selectedLineId))) return NextResponse.json({ success: false, errors: ['You do not have access to this production line.'] }, { status: 403 });
+  let query = getSupabaseAdmin().from('shipments')
     .select('*,shipment_pallets(pallet_id,pallets(id,sscc)),traceability_events(id,event_type,event_time,request_id)')
     .eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(200);
+  if (selectedPlantId) query = query.eq('plant_id', selectedPlantId);
+  if (selectedLineId) query = query.eq('production_line_id', selectedLineId);
+  const { data, error } = await query;
   if (error) return NextResponse.json({ success: false, errors: ['Unable to load shipments'] }, { status: 500 });
   const items: any[] = [];
   const role = getCurrentUserRole(context);
@@ -69,8 +78,12 @@ export async function POST(req: Request) {
   const destinationName = String(body?.destination_name || '').trim();
   const rawPalletIds = Array.isArray(body?.pallet_ids) ? body.pallet_ids.map((id: unknown) => String(id)) : [];
   const palletIds: string[] = Array.from(new Set<string>(rawPalletIds as string[])).sort();
-  const plantId = body?.plant_id ? String(body.plant_id) : null;
-  const productionLineId = body?.production_line_id ? String(body.production_line_id) : null;
+  const requestedPlantId = body?.plant_id ? String(body.plant_id) : null;
+  const requestedLineId = body?.production_line_id ? String(body.production_line_id) : null;
+  const resolvedScope = await resolveOperationalContext(req, { plantId: requestedPlantId, lineId: requestedLineId, requirePlant: true, requireLine: true });
+  if (!resolvedScope.operationalContext) return resolvedScope.response!;
+  const plantId = resolvedScope.operationalContext.plantId;
+  const productionLineId = resolvedScope.operationalContext.lineId;
   if (!requestId || requestId.length > 120 || !shipmentNumber || shipmentNumber.length > 120 || !destinationName || destinationName.length > 200 || !palletIds.length || palletIds.length > 500 || rawPalletIds.length !== palletIds.length) {
     return NextResponse.json({ success: false, errors: ['Request ID, shipment number, destination and unique pallet IDs are required'] }, { status: 400 });
   }

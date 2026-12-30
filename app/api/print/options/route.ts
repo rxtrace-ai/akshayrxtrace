@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { canUseLine, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, canUsePlant, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 import { filterAcceptedUnitLabels } from '@/lib/printCenter/selection';
 
 const LEVELS = ['unit', 'box', 'carton', 'pallet'] as const;
@@ -25,6 +25,10 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const skuCode = url.searchParams.get('sku_code')?.trim().toUpperCase();
   const requestedGenerationBatchId = url.searchParams.get('generation_batch_id')?.trim() || null;
+  const plantId = url.searchParams.get('plant_id');
+  const lineId = url.searchParams.get('production_line_id');
+  if (plantId && !await canUsePlant(context, plantId)) return NextResponse.json({ error: 'You do not have access to this plant.' }, { status: 403 });
+  if (lineId && (!plantId || !await canUseLine(context, plantId, lineId))) return NextResponse.json({ error: 'You do not have access to this production line.' }, { status: 403 });
 
   if (!skuCode) {
     const [skusResult, mastersResult] = await Promise.all([
@@ -47,9 +51,14 @@ export async function GET(req: Request) {
   const normalizedCode = String(sku?.sku_code || masters?.[0]?.sku_code || '').toUpperCase();
   if (!normalizedCode) return NextResponse.json({ items: [] });
 
-  const { data: generations, error: generationError } = await allRows((from, to) => admin.from('code_generation_batches')
-    .select('id,generation_family,sku_code_snapshot,product_batch_snapshot,unit_sku_master_id,symbol_type,created_at,plant_id,production_line_id')
-    .eq('company_id', context.companyId).ilike('sku_code_snapshot', normalizedCode).order('created_at', { ascending: false }).range(from, to));
+  const { data: generations, error: generationError } = await allRows((from, to) => {
+    let query = admin.from('code_generation_batches')
+      .select('id,generation_family,sku_code_snapshot,product_batch_snapshot,unit_sku_master_id,symbol_type,created_at,plant_id,production_line_id')
+      .eq('company_id', context.companyId).ilike('sku_code_snapshot', normalizedCode).order('created_at', { ascending: false }).range(from, to);
+    if (plantId) query = query.eq('plant_id', plantId);
+    if (lineId) query = query.eq('production_line_id', lineId);
+    return query;
+  });
   if (generationError) return NextResponse.json({ error: 'Unable to load accepted print batches' }, { status: 500 });
   const accessibleGenerations = [];
   for (const generation of generations || []) if (role === 'company_admin' || (generation.plant_id && generation.production_line_id && await canUseLine(context, generation.plant_id, generation.production_line_id))) accessibleGenerations.push(generation);

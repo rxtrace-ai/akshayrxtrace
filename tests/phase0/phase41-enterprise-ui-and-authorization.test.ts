@@ -48,13 +48,13 @@ describe('Phase 4.1 enterprise UI and authorization wiring', () => {
     expect(lineAssignments).toContain('Assign each plant to the seat before assigning its production lines.');
   });
 
-  it('filters Print Center profiles by selected plant and production line', () => {
+  it('uses the shared operational context to filter Print Center profiles by plant and line', () => {
     const printCenter = source('app/dashboard/operations/print-center/page.tsx');
-    const printPlants = source('app/api/print/plants/route.ts');
+    const contextProvider = source('components/layout/OperationalContextProvider.tsx');
     const printerApi = source('app/api/print/printers/route.ts');
-    expect(printCenter).toContain("fetch('/api/print/plants'");
+    expect(printCenter).toContain('useOperationalContext()');
     expect(printCenter).toContain('item.plant_id===plantId && item.production_line_id===productionLineId');
-    expect(printPlants).toContain('canUsePlant(context, plant.id)');
+    expect(contextProvider).toContain("fetch('/api/user/permissions/context'");
     expect(printerApi).toContain('canUseLine(context, item.plant_id, item.production_line_id)');
   });
 

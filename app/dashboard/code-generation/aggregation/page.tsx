@@ -7,6 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { useOperationalContext } from '@/components/layout/OperationalContextProvider';
 
 type Level = 'box' | 'carton' | 'pallet';
 type Session = { id: string; company_id?: string; parent_level: Level; parent_code: string; status: string; plant_id?: string | null; production_line_id?: string | null; expected_child_count?: number | null; expected_sku_code?: string | null; updated_at?: string };
@@ -43,10 +44,7 @@ export default function AggregationPage() {
   const [exactCodes, setExactCodes] = useState<string[]>([]);
   const [quantityBatch, setQuantityBatch] = useState('');
   const [quantitySku, setQuantitySku] = useState('');
-  const [plants, setPlants] = useState<Array<{ id: string; name: string }>>([]);
-  const [lines, setLines] = useState<Array<{ id: string; name: string }>>([]);
-  const [plantId, setPlantId] = useState('');
-  const [lineId, setLineId] = useState('');
+  const { plantId, lineId } = useOperationalContext();
   const pendingRequestIds = useRef(new Map<string, string>());
 
   const accepted = useMemo(() => events.filter((event) => event.scan_status === 'accepted').length, [events]);
@@ -55,15 +53,12 @@ export default function AggregationPage() {
   const missing = session?.expected_child_count == null ? null : Math.max(0, session.expected_child_count - accepted);
 
   useEffect(() => {
-    void fetch('/api/aggregation/sessions', { cache: 'no-store' }).then((response) => response.json()).then((out) => { setSavedSessions(out.items || []); setBulkHistory(out.imports || []); }).catch(() => undefined);
-  }, []);
-
-  useEffect(() => { void fetch('/api/print/plants', { cache: 'no-store' }).then((response) => response.json()).then((out) => setPlants(out.items || [])).catch(() => setPlants([])); }, []);
-  useEffect(() => {
-    setLineId(''); setLines([]);
-    if (!plantId) return;
-    void fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plantId)}`, { cache: 'no-store' }).then((response) => response.json()).then((out) => setLines(out.items || [])).catch(() => setLines([]));
-  }, [plantId]);
+    const params = new URLSearchParams();
+    if (plantId) params.set('plant_id', plantId);
+    if (lineId) params.set('production_line_id', lineId);
+    const query = params.size ? `?${params.toString()}` : '';
+    void fetch(`/api/aggregation/sessions${query}`, { cache: 'no-store' }).then((response) => response.json()).then((out) => { setSavedSessions(out.items || []); setBulkHistory(out.imports || []); }).catch(() => undefined);
+  }, [plantId, lineId]);
 
   useEffect(() => {
     if (!session?.company_id) { setTraceDetails(null); return; }
@@ -180,7 +175,6 @@ export default function AggregationPage() {
   return <div className="mx-auto max-w-5xl space-y-6">
     <div><h1 className="text-3xl font-semibold">Physical Aggregation</h1><p className="mt-1 text-sm text-gray-600">Build and audit Unit → Box → Carton → Pallet relationships.</p></div>
     {message && <Alert><AlertDescription>{message}</AlertDescription></Alert>}
-    <Card><CardContent className="grid gap-3 pt-6 md:grid-cols-3"><div className="md:col-span-3"><b>Operational context</b><p className="text-sm text-gray-500">Aggregation records the selected plant, line, and signed-in operator.</p></div><div><Label>Plant</Label><Select value={plantId || 'none'} onValueChange={(value) => setPlantId(value === 'none' ? '' : value)}><SelectTrigger><SelectValue placeholder="Select plant" /></SelectTrigger><SelectContent><SelectItem value="none">Select plant</SelectItem>{plants.map((plant) => <SelectItem key={plant.id} value={plant.id}>{plant.name}</SelectItem>)}</SelectContent></Select></div><div><Label>Production line</Label><Select value={lineId || 'none'} onValueChange={(value) => setLineId(value === 'none' ? '' : value)} disabled={!plantId}><SelectTrigger><SelectValue placeholder="Select line" /></SelectTrigger><SelectContent><SelectItem value="none">Select line</SelectItem>{lines.map((line) => <SelectItem key={line.id} value={line.id}>{line.name}</SelectItem>)}</SelectContent></Select></div></CardContent></Card>
     <div className="flex flex-wrap gap-2">{(['scan', 'csv', 'quantity', 'history'] as const).map((key) => <Button key={key} variant={tab === key ? 'default' : 'outline'} onClick={() => setTab(key)}>{key === 'scan' ? 'Scan Mode' : key === 'csv' ? 'Bulk CSV' : key === 'quantity' ? 'Assign by Quantity' : 'History'}</Button>)}</div>
     {tab === 'csv' && <Card><CardHeader><CardTitle>Bulk CSV aggregation</CardTitle><CardDescription>Upload exact parent-child relationships. Preview row validation before committing accepted rows.</CardDescription></CardHeader><CardContent className="space-y-4">
       <div className="grid gap-3 md:grid-cols-2"><div><Label>Aggregation level</Label><Select value={bulkLevel} onValueChange={(value: BulkLevel) => { setBulkLevel(value); setBulkRows([]); setBulkRequestId(''); }}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="unit">Unit → Box</SelectItem><SelectItem value="box">Box → Carton</SelectItem><SelectItem value="carton">Carton → Pallet</SelectItem></SelectContent></Select></div><div className="flex items-end"><a className="rounded border px-3 py-2 text-sm" download={`aggregation-${bulkLevel}-template.csv`} href={`data:text/csv;charset=utf-8,${encodeURIComponent(bulkLevel === 'unit' ? 'parent_box_sscc,unit_serial\n' : bulkLevel === 'box' ? 'parent_carton_sscc,box_sscc\n' : 'parent_pallet_sscc,carton_sscc\n')}`}>Download CSV template</a></div></div>

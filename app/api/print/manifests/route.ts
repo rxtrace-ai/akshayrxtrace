@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { phase1Context, canUsePlant, canUseLine, hasPermission, getCurrentUserRole, canAccessGenerationBatch } from '@/lib/phase1/auth';
 import { createPrintManifestSelection } from '@/lib/printCenter/selection';
+import { resolveOperationalContext } from '@/lib/phase1/operationalContext';
 
 export const runtime = 'nodejs';
 
@@ -10,7 +11,15 @@ export async function GET(req: Request) {
   if (!context) return response!;
   if (!hasPermission(context, 'print.execute') && !hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role cannot view print history.' }, { status: 403 });
   const admin = getSupabaseAdmin();
-  const { data, error } = await admin.from('print_manifests').select('*').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(100);
+  const params = new URL(req.url).searchParams;
+  const selectedPlantId = params.get('plant_id');
+  const selectedLineId = params.get('production_line_id');
+  if (selectedPlantId && !await canUsePlant(context, selectedPlantId)) return NextResponse.json({ error: 'You do not have access to this plant.' }, { status: 403 });
+  if (selectedLineId && (!selectedPlantId || !await canUseLine(context, selectedPlantId, selectedLineId))) return NextResponse.json({ error: 'You do not have access to this production line.' }, { status: 403 });
+  let query = admin.from('print_manifests').select('*').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(100);
+  if (selectedPlantId) query = query.eq('plant_id', selectedPlantId);
+  if (selectedLineId) query = query.eq('production_line_id', selectedLineId);
+  const { data, error } = await query;
   if (error) return NextResponse.json({ error: 'Unable to load print manifests' }, { status: 500 });
   const visible: any[] = [];
   const role = getCurrentUserRole(context);
@@ -32,8 +41,12 @@ export async function POST(req: Request) {
   const format = String(body?.format || '').toLowerCase();
   const itemCount = Number(body?.item_count);
   const requestId = String(body?.request_id || '').trim();
-  const plantId = body?.plant_id ? String(body.plant_id) : null;
-  const productionLineId = body?.production_line_id ? String(body.production_line_id) : null;
+  const requestedPlantId = body?.plant_id ? String(body.plant_id) : null;
+  const requestedLineId = body?.production_line_id ? String(body.production_line_id) : null;
+  const resolvedScope = await resolveOperationalContext(req, { plantId: requestedPlantId, lineId: requestedLineId, requirePlant: true, requireLine: true });
+  if (!resolvedScope.operationalContext) return resolvedScope.response!;
+  const plantId = resolvedScope.operationalContext.plantId;
+  const productionLineId = resolvedScope.operationalContext.lineId;
   const role = getCurrentUserRole(context);
   const templateKey = String(body?.template_key || 'standard-unit').trim().slice(0, 80);
   const checksum = body?.checksum_sha256 == null ? null : String(body.checksum_sha256);
@@ -45,9 +58,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'A supported format and valid item_count are required' }, { status: 400 });
   }
   if ((skuCode || productBatch || packagingLevel || generationBatchIds.length) && (!skuCode || !productBatch || !['unit','box','carton','pallet'].includes(packagingLevel || '') || !generationBatchIds.length)) return NextResponse.json({ error: 'SKU, batch, packaging level and resolved generation batches are required together' }, { status: 400 });
-  if (role !== 'company_admin' && !productionLineId) return NextResponse.json({ error: 'Select an assigned production line before creating a print job.' }, { status: 400 });
-  if (body?.printer_name && (!plantId || !productionLineId)) return NextResponse.json({ error: 'Select a plant and production line before printing' }, { status: 400 });
-  if (!await canUsePlant(context, plantId)) return NextResponse.json({ error: 'Plant access denied' }, { status: 403 });
+  if (!plantId || !productionLineId) return NextResponse.json({ error: 'Select a plant and production line before creating a print job.' }, { status: 400 });
   const admin = getSupabaseAdmin();
   let selectedLine: { id: string; name: string } | null = null;
   if (productionLineId) {

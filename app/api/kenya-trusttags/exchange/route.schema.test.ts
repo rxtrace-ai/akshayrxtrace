@@ -120,10 +120,10 @@ describe('Kenya / TrustTags GET against migration schema', () => {
       CREATE TABLE labels_units (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL REFERENCES companies(id),
         sku_id uuid, gtin text, batch text, mfd text, expiry text, created_at timestamptz NOT NULL DEFAULT now(),
-        generation_batch_id uuid
+        generation_batch_id uuid, plant_id uuid, production_line_id uuid
       );
       CREATE TABLE shipments (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL REFERENCES companies(id), plant_id uuid,
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL REFERENCES companies(id), plant_id uuid, production_line_id uuid,
         shipment_number text NOT NULL, request_id text NOT NULL, request_hash text NOT NULL, destination_name text NOT NULL,
         destination_gln text, country_code text, profile_key text, status text NOT NULL DEFAULT 'draft', created_by uuid NOT NULL,
         dispatched_at timestamptz, received_at timestamptz, received_by uuid, created_at timestamptz NOT NULL DEFAULT now(),

@@ -1,10 +1,7 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-
-type Plant = { id: string; name: string; plant_code?: string | null };
-type Line = { id: string; plant_id: string; name: string; line_code?: string | null };
-type ContextResponse = { company?: { id: string; name: string }; role?: string; plants?: Plant[]; lines?: Line[] };
+import { useState } from 'react';
+import { useOperationalContext } from '@/components/layout/OperationalContextProvider';
 
 const roleNames: Record<string, string> = {
   company_admin: 'Company Admin', plant_manager: 'Plant Manager', line_supervisor: 'Line Supervisor',
@@ -12,48 +9,44 @@ const roleNames: Record<string, string> = {
 };
 
 export default function OperationalContextBar() {
-  const [data, setData] = useState<ContextResponse | null>(null);
-  const [plantId, setPlantId] = useState('');
-  const [lineId, setLineId] = useState('');
-  const [loading, setLoading] = useState(true);
+  const { data, plantId, lineId, plants, lines, loading, error, setPlantId, setLineId } = useOperationalContext();
+  const [editing, setEditing] = useState(false);
+  if (loading) return <section aria-label="Current work area" className="border-b border-teal-100 bg-white px-6 py-2 text-xs text-slate-500">Loading your work area…</section>;
+  if (error || !data?.company || !data.role) return <section aria-label="Current work area" role="status" className="border-b border-amber-200 bg-amber-50 px-6 py-2 text-xs text-amber-800">{error || 'Your work area is unavailable. Refresh to try again.'}</section>;
 
-  useEffect(() => {
-    let active = true;
-    fetch('/api/user/permissions/context', { cache: 'no-store' }).then((response) => response.json()).then((payload: ContextResponse) => {
-      if (!active) return;
-      setData(payload);
-      const saved = localStorage.getItem('rxtrace:operational-context');
-      if (saved) {
-        try {
-          const value = JSON.parse(saved) as { plant_id?: string; line_id?: string };
-          const validPlant = payload.plants?.some((plant) => plant.id === value.plant_id) ? value.plant_id! : '';
-          const validLine = payload.lines?.some((line) => line.id === value.line_id && line.plant_id === validPlant) ? value.line_id! : '';
-          setPlantId(validPlant); setLineId(validLine);
-        } catch { localStorage.removeItem('rxtrace:operational-context'); }
-      }
-    }).catch(() => undefined).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, []);
+  const plant = plants.find((item) => item.id === plantId);
+  const line = lines.find((item) => item.id === lineId);
+  const role = data.role.toLowerCase();
+  const plantRequired = plants.length > 0;
+  const lineRequired = Boolean(plant && lines.length > 0);
+  const noContextMessage = !plantRequired
+    ? 'No active plant is assigned to your account.'
+    : !plant
+      ? 'Select a plant to continue.'
+      : !line && lineRequired
+        ? role === 'operator' ? 'No active production line is assigned to your account.' : 'Select a production line to continue.'
+        : !lines.length ? 'No active production line is assigned to your account.' : '';
 
-  useEffect(() => {
-    if (!data) return;
-    localStorage.setItem('rxtrace:operational-context', JSON.stringify({ plant_id: plantId || null, line_id: lineId || null }));
-  }, [data, plantId, lineId]);
-
-  if (loading || !data?.company || !data.role) return null;
-  const lines = (data.lines || []).filter((line) => line.plant_id === plantId);
   return <section aria-label="Current work area" className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-teal-100 bg-white px-6 py-2 text-xs text-slate-700">
     <span><span className="font-medium">Company:</span> {data.company.name}</span>
-    <span><span className="font-medium">Role:</span> {roleNames[data.role] || data.role}</span>
-    <label className="flex items-center gap-1">Plant
-      <select aria-label="Current plant" className="rounded border border-slate-300 bg-white px-2 py-1" value={plantId} onChange={(event) => { setPlantId(event.target.value); setLineId(''); }}>
-        <option value="">Select plant</option>{(data.plants || []).map((plant) => <option key={plant.id} value={plant.id}>{plant.name}{plant.plant_code ? ` (${plant.plant_code})` : ''}</option>)}
-      </select>
-    </label>
-    <label className="flex items-center gap-1">Production line
-      <select aria-label="Current production line" className="rounded border border-slate-300 bg-white px-2 py-1" value={lineId} disabled={!plantId} onChange={(event) => setLineId(event.target.value)}>
-        <option value="">Select line</option>{lines.map((line) => <option key={line.id} value={line.id}>{line.name}{line.line_code ? ` (${line.line_code})` : ''}</option>)}
-      </select>
-    </label>
+    <span><span className="font-medium">Plant:</span> {plant?.name || 'Not selected'}</span>
+    <span><span className="font-medium">Production line:</span> {line?.name || 'Not selected'}</span>
+    <span><span className="font-medium">Role:</span> {roleNames[role] || data.role}</span>
+    <button type="button" className="rounded border border-slate-300 px-2 py-1 font-medium text-teal-800 hover:bg-teal-50" aria-expanded={editing} onClick={() => setEditing((current) => !current)}>
+      {editing ? 'Done' : 'Change context'}
+    </button>
+    {editing ? <div className="flex flex-wrap items-center gap-3">
+      <label className="flex items-center gap-1">Plant
+        <select aria-label="Current plant" className="rounded border border-slate-300 bg-white px-2 py-1" value={plantId} disabled={role === 'operator'} onChange={(event) => setPlantId(event.target.value)}>
+          <option value="">Select plant</option>{plants.map((item) => <option key={item.id} value={item.id}>{item.name}{item.plant_code ? ` (${item.plant_code})` : ''}</option>)}
+        </select>
+      </label>
+      <label className="flex items-center gap-1">Production line
+        <select aria-label="Current production line" className="rounded border border-slate-300 bg-white px-2 py-1" value={lineId} disabled={!plantId || role === 'operator' || lines.length <= 1} onChange={(event) => setLineId(event.target.value)}>
+          <option value="">Select line</option>{lines.map((item) => <option key={item.id} value={item.id}>{item.name}{item.line_code ? ` (${item.line_code})` : ''}</option>)}
+        </select>
+      </label>
+    </div> : null}
+    {noContextMessage ? <p role="status" className="w-full text-amber-700">{noContextMessage}</p> : null}
   </section>;
 }

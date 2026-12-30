@@ -6,7 +6,15 @@ export async function GET(req: Request) {
   const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'print.execute')) return NextResponse.json({ error: 'Your role cannot view print dispositions.' }, { status: 403 });
-  const { data, error } = await getSupabaseAdmin().from('label_dispositions').select('*').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500);
+  const params = new URL(req.url).searchParams;
+  const selectedPlantId = params.get('plant_id');
+  const selectedLineId = params.get('production_line_id');
+  if (selectedPlantId && !await canUsePlant(context, selectedPlantId)) return NextResponse.json({ error: 'You do not have access to this plant.' }, { status: 403 });
+  if (selectedLineId && (!selectedPlantId || !await canUseLine(context, selectedPlantId, selectedLineId))) return NextResponse.json({ error: 'You do not have access to this production line.' }, { status: 403 });
+  let query = getSupabaseAdmin().from('label_dispositions').select('*').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500);
+  if (selectedPlantId) query = query.eq('plant_id', selectedPlantId);
+  if (selectedLineId) query = query.eq('production_line_id', selectedLineId);
+  const { data, error } = await query;
   if (error) return NextResponse.json({ error: 'Unable to load label dispositions' }, { status: 500 });
   const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
   const items = [];

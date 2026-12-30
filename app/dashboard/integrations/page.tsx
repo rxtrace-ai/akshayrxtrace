@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { ChangeEvent, useEffect, useMemo, useState } from 'react';
 import { Activity, ArrowRight, CheckCircle2, CircleAlert, Clock3, FileUp, Loader2, Network, Pause, Play, Plus, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { useOperationalContext } from '@/components/layout/OperationalContextProvider';
 
 type Provider = { provider_key:string; category:string; display_name:string; auth_strategies:string[]; capabilities:string[]; adapter_version:string; connection_mode:string; notes:string };
 type Integration = { id:string; provider_key:string; category:string; display_name:string; environment:string; auth_strategy:string; endpoint_url:string|null; plant_id:string|null; production_line_id:string|null; warehouse_code:string|null; status:string; last_connection_status:string; last_connection_checked_at:string|null; last_successful_sync_at:string|null; last_failed_sync_at:string|null; credential_configured:boolean; adapter_version:string; webhook_enabled:boolean; polling_interval_seconds:number|null };
@@ -26,8 +27,7 @@ function niceTime(value:string|null) { return value ? new Date(value).toLocaleSt
 export default function IntegrationHubPage() {
   const [data,setData] = useState<HubData|null>(null);
   const [providers,setProviders] = useState<Provider[]>([]);
-  const [plants,setPlants] = useState<Array<{id:string;name:string}>>([]);
-  const [lines,setLines] = useState<Array<{id:string;plant_id:string;name:string}>>([]);
+  const { plants, lines, plantId, lineId } = useOperationalContext();
   const [selected,setSelected] = useState<Integration|null>(null);
   const [details,setDetails] = useState<any>(null);
   const [loading,setLoading] = useState(true);
@@ -48,8 +48,6 @@ export default function IntegrationHubPage() {
   const [syncDirection,setSyncDirection] = useState('bidirectional');
   const [syncModes,setSyncModes] = useState<string[]>(['manual']);
   const [pollingInterval,setPollingInterval] = useState('300');
-  const [plantId,setPlantId] = useState('');
-  const [lineId,setLineId] = useState('');
   const [fieldNames,setFieldNames] = useState<Record<string,string>>({});
   const [mappingOptions,setMappingOptions] = useState<Record<string,{dateFormat:string;unitMultiplier:string}>>({});
   const [csvFile,setCsvFile] = useState<File|null>(null);
@@ -59,19 +57,18 @@ export default function IntegrationHubPage() {
 
   const chosenProvider = providers.find((item)=>item.provider_key===providerKey);
   const providerOptions = useMemo(()=>providers.filter((item)=>item.category===category || ['generic_rest','generic_soap','csv_file_exchange'].includes(item.provider_key)),[providers,category]);
-  const selectedLines = useMemo(()=>lines.filter((line)=>line.plant_id===plantId),[lines,plantId]);
 
   async function loadHub() {
     setLoading(true); setPageError('');
     try {
-      const [hubResponse,providerResponse,scopeResponse] = await Promise.all([
-        fetch(API,{cache:'no-store'}),fetch('/api/integrations/providers',{cache:'no-store'}),fetch('/api/user/permissions/context',{cache:'no-store'}),
+      const [hubResponse,providerResponse] = await Promise.all([
+        fetch(API,{cache:'no-store'}),fetch('/api/integrations/providers',{cache:'no-store'}),
       ]);
-      const [hub,providerBody,scope] = await Promise.all([hubResponse.json(),providerResponse.json(),scopeResponse.json()]);
+      const [hub,providerBody] = await Promise.all([hubResponse.json(),providerResponse.json()]);
       if (hubResponse.status===401) throw new Error('Sign in to view your integrations.');
       if (hubResponse.status===403 || providerResponse.status===403) throw new Error('Your role does not have access to the Integration Hub.');
       if (!hubResponse.ok) throw new Error(hub?.error?.message || 'Unable to load your integrations.');
-      setData(hub); setProviders(providerBody.providers || []); setPlants(scope.plants || []); setLines(scope.lines || []);
+      setData(hub); setProviders(providerBody.providers || []);
     } catch (error) { setPageError(error instanceof Error?error.message:'Unable to load the Integration Hub.'); }
     finally { setLoading(false); }
   }
@@ -187,8 +184,7 @@ export default function IntegrationHubPage() {
       <label className="text-sm font-medium">API version <span className="font-normal text-slate-500">(optional)</span><input value={apiVersion} onChange={(event)=>setApiVersion(event.target.value)} placeholder="e.g. v2" className="mt-1 w-full rounded-md border px-3 py-2"/></label>
       <label className="text-sm font-medium">Warehouse code <span className="font-normal text-slate-500">(optional)</span><input value={warehouseCode} onChange={(event)=>setWarehouseCode(event.target.value)} placeholder="e.g. WH-NORTH" className="mt-1 w-full rounded-md border px-3 py-2"/></label>
       {data.permissions.can_manage_credentials&&authStrategy!=='file_exchange'&&<label className="text-sm font-medium sm:col-span-2">Credential or token<input type="password" autoComplete="new-password" value={credential} onChange={(event)=>setCredential(event.target.value)} placeholder="Stored encrypted on the server" className="mt-1 w-full rounded-md border px-3 py-2"/><span className="mt-1 block text-xs font-normal text-slate-500">The value is encrypted before it is saved and is never shown again.</span></label>}
-      <label className="text-sm font-medium">Plant <span className="font-normal text-slate-500">(optional)</span><select value={plantId} onChange={(event)=>{setPlantId(event.target.value);setLineId('');}} className="mt-1 w-full rounded-md border bg-white px-3 py-2"><option value="">Company-wide / not selected</option>{plants.map((item)=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-      <label className="text-sm font-medium">Production line <span className="font-normal text-slate-500">(optional)</span><select value={lineId} onChange={(event)=>setLineId(event.target.value)} disabled={!plantId} className="mt-1 w-full rounded-md border bg-white px-3 py-2 disabled:bg-slate-50"><option value="">All permitted lines</option>{selectedLines.map((item)=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+      <div className="rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-600 sm:col-span-2">Operational context: {plants.find((item)=>item.id===plantId)?.name || 'Company-wide'} / {lines.find((item)=>item.id===lineId)?.name || 'All permitted lines'}</div>
       <label className="text-sm font-medium">Data flow<select value={syncDirection} onChange={(event)=>setSyncDirection(event.target.value)} className="mt-1 w-full rounded-md border bg-white px-3 py-2"><option value="inbound">Into RxTrace</option><option value="outbound">Out of RxTrace</option><option value="bidirectional">Both directions</option></select></label>
       <fieldset className="text-sm sm:col-span-2"><legend className="font-medium">Sync methods</legend><div className="mt-2 flex flex-wrap gap-x-5 gap-y-2">{[['manual','Manual'],['scheduled','Scheduled'],['polling','Polling'],['webhook','Webhook'],['file_exchange','File exchange']].map(([value,label])=><label key={value} className="inline-flex items-center gap-2"><input type="checkbox" checked={syncModes.includes(value)} onChange={(event)=>setSyncModes((current)=>event.target.checked?[...new Set([...current,value])]:current.filter((item)=>item!==value))}/>{label}</label>)}</div>{syncModes.includes('polling')&&<label className="mt-2 block max-w-xs text-xs text-slate-600">Polling interval in seconds<input type="number" min="60" max="86400" step="60" value={pollingInterval} onChange={(event)=>setPollingInterval(event.target.value)} className="mt-1 w-full rounded-md border px-3 py-2 text-sm"/></label>}</fieldset>
       <div className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600 sm:col-span-2">{chosenProvider?.notes || 'Select a provider to view setup requirements.'}</div>

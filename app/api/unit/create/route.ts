@@ -16,6 +16,7 @@ import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } f
 import { createCodeGenerationBatch, updateCodeGenerationBatch } from '@/lib/codeGeneration/batches';
 import { gs1DigitalLink } from '@/lib/epcis/v2';
 import { writeAuditEvent } from '@/lib/audit';
+import { resolveOperationalContext } from '@/lib/phase1/operationalContext';
 
 const MAX_UNITS_PER_REQUEST = 1000;
 const DB_INSERT_BATCH_SIZE = 1000;
@@ -148,8 +149,12 @@ async function generate(req: Request) {
       compliance_profile,
       product_registration,
     } = body;
-    const operationalPlantId = typeof body?.plant_id === 'string' ? body.plant_id : null;
-    const operationalLineId = typeof body?.production_line_id === 'string' ? body.production_line_id : null;
+    const requestedPlantId = typeof body?.plant_id === 'string' ? body.plant_id : null;
+    const requestedLineId = typeof body?.production_line_id === 'string' ? body.production_line_id : null;
+    const resolvedScope = await resolveOperationalContext(req, { plantId: requestedPlantId, lineId: requestedLineId, requirePlant: true, requireLine: true });
+    if (!resolvedScope.operationalContext) return resolvedScope.response!;
+    const operationalPlantId = resolvedScope.operationalContext.plantId;
+    const operationalLineId = resolvedScope.operationalContext.lineId;
 
     if (requestedCompanyId && requestedCompanyId !== authCompanyId) {
       const response = errorResponse('FORBIDDEN', 'Forbidden', 403);
@@ -521,11 +526,11 @@ async function generate(req: Request) {
         bizStep: 'urn:epcglobal:cbv:bizstep:commissioning', disposition: 'urn:epcglobal:cbv:disp:active',
         epcList: rows.map((row) => gs1DigitalLink(String(gtinForStorage), row.serial)),
         ilmd: { lotNumber: resolvedBatch, itemExpirationDate: resolvedExpiry },
-        'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId,
+        'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId, 'rxtrace:productionLineId': operationalLineId,
         'rxtrace:operatorId': user.id, 'rxtrace:requestId': requestId,
       };
       const { error: eventError } = await supabase.from('traceability_events').insert({
-        company_id: authCompanyId, event_type: 'commissioning', event_time: eventTime,
+        company_id: authCompanyId, plant_id: operationalPlantId, event_type: 'commissioning', event_time: eventTime,
         business_step: 'urn:epcglobal:cbv:bizstep:commissioning', disposition: 'urn:epcglobal:cbv:disp:active',
         production_line_id: operationalLineId,
         request_id: requestId, correlation_id: requestId, payload, created_by: user.id,
@@ -538,6 +543,19 @@ async function generate(req: Request) {
           throw new Error('Commissioning trace event could not be saved; generated labels were rolled back for a safe retry.');
         }
       }
+    }
+
+    try {
+      await writeAuditEvent({
+        context, action: 'generation.unit.created', result: 'success', resourceType: 'generation_batch',
+        resourceId: batchLogId, plantId: operationalPlantId, productionLineId: operationalLineId,
+        request: req, requestId: idempotency.kind === 'ok' ? idempotency.key : null,
+        newState: { sku_code: normalizedSkuCode, batch: resolvedBatch, quantity: rows.length },
+        metadata: { serials: rows.map((row) => row.serial), sku_code: normalizedSkuCode, batch: resolvedBatch },
+      });
+    } catch {
+      await rollbackGeneration();
+      throw new Error('Generation audit event could not be saved; unit labels were rolled back for a safe retry.');
     }
 
     const response = successResponse({

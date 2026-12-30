@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useOperationalContext } from '@/components/layout/OperationalContextProvider';
 import Link from 'next/link';
 
 type AuditRow = {
@@ -75,11 +76,10 @@ function isUuid(value: string | null) {
 }
 
 export default function AuditPage() {
+  const { data: operationalContext, plantId, lineId, plants, lines } = useOperationalContext();
   const [rows, setRows] = useState<AuditRow[]>([]);
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
-  const [plantId, setPlantId] = useState('');
-  const [lineId, setLineId] = useState('');
   const [sku, setSku] = useState('');
   const [batch, setBatch] = useState('');
   const [serial, setSerial] = useState('');
@@ -103,13 +103,17 @@ export default function AuditPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [denied, setDenied] = useState(false);
-  const [permissions, setPermissions] = useState<string[] | null>(null);
   const [selected, setSelected] = useState<AuditRow | null>(null);
-  const [plants, setPlants] = useState<ScopeOption[]>([]);
-  const [lines, setLines] = useState<ScopeOption[]>([]);
   const [skus, setSkus] = useState<SkuOption[]>([]);
   const [units, setUnits] = useState<UnitOption[]>([]);
   const [appliedParams, setAppliedParams] = useState(() => new URLSearchParams());
+
+  const contextualParams = useMemo(() => {
+    const params = new URLSearchParams(appliedParams);
+    if (plantId) params.set('plant_id', plantId); else params.delete('plant_id');
+    if (lineId) params.set('line_id', lineId); else params.delete('line_id');
+    return params;
+  }, [appliedParams, plantId, lineId]);
 
   const filterParams = useMemo(() => {
     const params = new URLSearchParams();
@@ -158,32 +162,27 @@ export default function AuditPage() {
     }
   }, [sort]);
 
-  useEffect(() => { void fetchLogs(1, appliedParams); }, [fetchLogs, appliedParams]);
+  useEffect(() => { void fetchLogs(1, contextualParams); }, [fetchLogs, contextualParams]);
 
   useEffect(() => {
     let active = true;
     Promise.all([
-      fetch('/api/user/permissions/context', { cache: 'no-store' }).then((response) => response.json()),
       fetch('/api/skus', { cache: 'no-store' }).then((response) => response.json()),
       fetch('/api/skus?scope=unit_master', { cache: 'no-store' }).then((response) => response.json()),
-    ]).then(([context, skuBody, unitBody]) => {
+    ]).then(([skuBody, unitBody]) => {
       if (!active) return;
-      if (Array.isArray(context?.permissions)) setPermissions(context.permissions);
-      setPlants(Array.isArray(context?.plants) ? context.plants : []);
-      setLines(Array.isArray(context?.lines) ? context.lines : []);
       setSkus(Array.isArray(skuBody?.skus) ? skuBody.skus : []);
       setUnits(Array.isArray(unitBody?.items) ? unitBody.items : []);
     }).catch(() => undefined);
     return () => { active = false; };
   }, []);
 
-  const permittedLines = useMemo(() => lines.filter((line) => !plantId || line.plant_id === plantId), [lines, plantId]);
   const batchOptions = useMemo(() => [...new Set(units.filter((unit) => (!sku || unit.sku_code === sku) && unit.batch).map((unit) => String(unit.batch)))].sort(), [units, sku]);
   const plantNames = useMemo(() => new Map(plants.map((plant) => [plant.id, plant.name])), [plants]);
   const lineNames = useMemo(() => new Map(lines.map((line) => [line.id, line.name])), [lines]);
-  const canExport = Boolean(permissions?.includes('audit.view') && permissions.includes('export.reports'));
+  const canExport = Boolean(operationalContext?.permissions?.includes('audit.view') && operationalContext.permissions.includes('export.reports'));
   const exportUrl = (format: 'csv' | 'pdf') => {
-    const params = new URLSearchParams(appliedParams);
+    const params = new URLSearchParams(contextualParams);
     params.set('type', 'audit');
     params.set('format', format);
     return `/api/audit/export?${params.toString()}`;
@@ -194,7 +193,7 @@ export default function AuditPage() {
   }
 
   function clearFilters() {
-    setFrom(''); setTo(''); setPlantId(''); setLineId(''); setSku(''); setBatch(''); setSerial(''); setSscc(''); setShipmentNumber('');
+    setFrom(''); setTo(''); setSku(''); setBatch(''); setSerial(''); setSscc(''); setShipmentNumber('');
     setActionGroup(''); setStatus(''); setActorId(''); setRole(''); setAction(''); setResourceType(''); setResourceId(''); setRequestId(''); setEventType(''); setDatabaseOperation('');
     setAppliedParams(new URLSearchParams());
   }
@@ -226,8 +225,7 @@ export default function AuditPage() {
       <section className="mb-6 rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
         <div className="mb-4 rounded-md bg-teal-50 px-3 py-2 text-sm text-teal-900">Company and signed-in user are applied automatically. Search by SKU, batch, serial, SSCC, or shipment number; plant and line are optional.</div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <label className="text-xs font-medium text-slate-600">Plant<select className={`${inputClass} mt-1`} value={plantId} onChange={(event) => { setPlantId(event.target.value); setLineId(''); }}><option value="">All permitted plants</option>{plants.map((plant) => <option key={plant.id} value={plant.id}>{plant.name}{plant.plant_code ? ` (${plant.plant_code})` : ''}</option>)}</select></label>
-          <label className="text-xs font-medium text-slate-600">Production line<select className={`${inputClass} mt-1`} value={lineId} onChange={(event) => setLineId(event.target.value)}><option value="">All permitted lines</option>{permittedLines.map((line) => <option key={line.id} value={line.id}>{line.name}{line.line_code ? ` (${line.line_code})` : ''}</option>)}</select></label>
+          <div className="rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-600">Scope: {plants.find((plant) => plant.id === plantId)?.name || 'All permitted plants'} / {lines.find((line) => line.id === lineId)?.name || 'All permitted lines'}. Change it in the work area above.</div>
           <label className="text-xs font-medium text-slate-600">SKU<select className={`${inputClass} mt-1`} value={sku} onChange={(event) => { setSku(event.target.value); setBatch(''); }}><option value="">All SKUs</option>{skus.map((item) => <option key={item.sku_code} value={item.sku_code}>{item.sku_name} ({item.sku_code})</option>)}</select></label>
           <label className="text-xs font-medium text-slate-600">Batch<select className={`${inputClass} mt-1`} value={batch} onChange={(event) => setBatch(event.target.value)}><option value="">All batches</option>{batchOptions.map((value) => <option key={value} value={value}>{value}</option>)}</select></label>
           <label className="text-xs font-medium text-slate-600">Serial number<input className={`${inputClass} mt-1`} value={serial} onChange={(event) => setSerial(event.target.value)} placeholder="Enter a serial number" /></label>
@@ -289,8 +287,8 @@ export default function AuditPage() {
         <div className="flex items-center justify-between gap-3 px-4 py-3">
           <span className="text-xs text-slate-500">Page {page} of {Math.max(totalPages, 1)}</span>
           <div className="flex gap-2">
-            <button type="button" className="rounded border border-slate-300 px-3 py-1.5 text-sm disabled:opacity-50" disabled={page <= 1 || loading} onClick={() => void fetchLogs(page - 1, appliedParams)}>Previous</button>
-            <button type="button" className="rounded border border-slate-300 px-3 py-1.5 text-sm disabled:opacity-50" disabled={page >= totalPages || loading} onClick={() => void fetchLogs(page + 1, appliedParams)}>Next</button>
+            <button type="button" className="rounded border border-slate-300 px-3 py-1.5 text-sm disabled:opacity-50" disabled={page <= 1 || loading} onClick={() => void fetchLogs(page - 1, contextualParams)}>Previous</button>
+            <button type="button" className="rounded border border-slate-300 px-3 py-1.5 text-sm disabled:opacity-50" disabled={page >= totalPages || loading} onClick={() => void fetchLogs(page + 1, contextualParams)}>Next</button>
           </div>
         </div>
       </section>

@@ -60,7 +60,12 @@ export async function GET(req: Request) {
     if (configurationError) throw queryFailure('Could not initialize the company TrustTags file-exchange profile.', configurationError);
     if (!configuration) throw new Error('Could not initialize the company TrustTags file-exchange profile.');
     failureStage = 'exchange_options';
-    let options = await listExchangeOptions(admin, context.companyId);
+    const params = new URL(req.url).searchParams;
+    const selectedPlantId = params.get('plant_id');
+    const selectedLineId = params.get('production_line_id');
+    if (selectedPlantId && !await canUsePlant(context, selectedPlantId)) return NextResponse.json({ success: false, error: 'You do not have access to this plant.' }, { status: 403 });
+    if (selectedLineId && (!selectedPlantId || !await canUseLine(context, selectedPlantId, selectedLineId))) return NextResponse.json({ success: false, error: 'You do not have access to this production line.' }, { status: 403 });
+    let options = await listExchangeOptions(admin, context.companyId, selectedPlantId, selectedLineId);
     let allowedShipmentIds: string[] | null = null;
     if (access.requiresShipment || access.requiresPlant) {
       failureStage = 'shipment_scope';
@@ -70,8 +75,9 @@ export async function GET(req: Request) {
         const lineAllowed = !access.isLineSupervisor || (shipment.plant_id && shipment.production_line_id && await canUseLine(context, String(shipment.plant_id), String(shipment.production_line_id)));
         if (plantAllowed && lineAllowed) scopedShipments.push(shipment);
       }
+      if (selectedPlantId) scopedShipments.splice(0, scopedShipments.length, ...scopedShipments.filter((shipment: any) => shipment.plant_id === selectedPlantId && (!selectedLineId || shipment.production_line_id === selectedLineId)));
       allowedShipmentIds = scopedShipments.map((shipment: any) => String(shipment.id));
-      const requestedShipmentId = new URL(req.url).searchParams.get('shipment_id');
+      const requestedShipmentId = params.get('shipment_id');
       if (requestedShipmentId) {
         const allowed = scopedShipments.some((shipment: any) => String(shipment.id) === requestedShipmentId);
         if (!allowed) return NextResponse.json({ success: false, error: 'Selected shipment is not assigned to your account.' }, { status: 403 });
@@ -80,6 +86,11 @@ export async function GET(req: Request) {
       } else {
         options = { ...options, skus: [], batches: [], shipments: scopedShipments };
       }
+    }
+    if (selectedPlantId && !access.requiresShipment && !access.requiresPlant) {
+      const scopedShipments = (options.shipments as any[]).filter((shipment: any) => shipment.plant_id === selectedPlantId && (!selectedLineId || shipment.production_line_id === selectedLineId));
+      allowedShipmentIds = scopedShipments.map((shipment: any) => String(shipment.id));
+      options = { ...options, shipments: scopedShipments };
     }
     failureStage = 'export_history';
     const exportColumns = 'id,country_code,provider_key,file_type,adapter_version,file_name,checksum_sha256,row_count,status,request_id,sku_id,batch,shipment_id,created_by,created_at,download_count,last_downloaded_at,metadata';

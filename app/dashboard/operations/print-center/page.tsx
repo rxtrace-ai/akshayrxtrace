@@ -11,6 +11,7 @@ import { exportLabels, renderLabelsAsBlob, renderRawLabels, type LabelData } fro
 import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
 import { createReprintLabel, type PrintLevel } from '@/lib/printCenter/selection';
 import { getPrintAgentState, type PrintAgentState } from '@/lib/printCenter/printer';
+import { useOperationalContext } from '@/components/layout/OperationalContextProvider';
 
 type PrintFormat = 'PDF' | 'PNG' | 'JPG' | 'ZPL' | 'EPL' | 'CSV' | 'TXT';
 type PrintSku = { id: string | null; sku_code: string; sku_name: string };
@@ -42,8 +43,7 @@ export default function PrintCenterPage() {
   const [format, setFormat] = useState<PrintFormat>('PDF'); const [skus, setSkus] = useState<PrintSku[]>([]); const [skuCode, setSkuCode] = useState(''); const [batches, setBatches] = useState<PrintBatch[]>([]); const [batch, setBatch] = useState(''); const [level, setLevel] = useState<PrintLevel>('unit'); const [quantity, setQuantity] = useState('1'); const [catalogBusy, setCatalogBusy] = useState(false);
   const [template, setTemplate] = useState('standard-unit'); const [message, setMessage] = useState(''); const [busy, setBusy] = useState(false);
   const [generationBatchId, setGenerationBatchId] = useState(''); const [agentRunning, setAgentRunning] = useState(false); const [agentState, setAgentState] = useState<AgentState>('checking'); const [printers, setPrinters] = useState<any[]>([]); const [profiles, setProfiles] = useState<any[]>([]); const [printerId, setPrinterId] = useState(''); const [productionLine, setProductionLine] = useState('');
-  const [plants, setPlants] = useState<Plant[]>([]); const [plantId, setPlantId] = useState('');
-  const [lines, setLines] = useState<ProductionLine[]>([]); const [productionLineId, setProductionLineId] = useState('');
+  const { plants, lines, plantId, lineId: productionLineId } = useOperationalContext();
   const [batchRows, setBatchRows] = useState<BatchRow[]>([]); const [selectedRowId, setSelectedRowId] = useState(''); const [hasMoreRows, setHasMoreRows] = useState(false); const [nextBatchOffset, setNextBatchOffset] = useState(0); const [loadingRows, setLoadingRows] = useState(false);
   const [scope, setScope] = useState(''); const [loadedLabels, setLoadedLabels] = useState<any[]>([]); const [loadedLabelRowId, setLoadedLabelRowId] = useState(''); const syncing = useRef(false);
   const [manualPrinter, setManualPrinter] = useState({ brand:'', model:'', printer_name:'', connection_type:'ethernet', ip_address:'', port:'9100', baud_rate:'9600', supported_format:'ZPL', production_line:'', local_identifier:'' });
@@ -56,10 +56,14 @@ export default function PrintCenterPage() {
   const selectedBatch = batchOptions.find((item) => item.batch.toUpperCase() === batch.toUpperCase()) || (selectedRow ? { sku_code:selectedRow.sku_code, batch:selectedRow.batch, gtin:selectedRow.gtin, expiry:selectedRow.expiry, available_by_level:{unit:0,box:0,carton:0,pallet:0,...{[selectedRow.level]:selectedRow.available_quantity}} } : undefined);
   const available = selectedRow?.available_quantity || selectedBatch?.available_by_level[level] || 0;
   const refresh = useCallback(async () => {
-    const [a, b] = await Promise.all([fetch('/api/print/manifests', { cache: 'no-store' }).then((r) => r.json()), fetch('/api/print/dispositions', { cache: 'no-store' }).then((r) => r.json())]);
+    const query = new URLSearchParams();
+    if (plantId) query.set('plant_id', plantId);
+    if (productionLineId) query.set('production_line_id', productionLineId);
+    const suffix = query.size ? `?${query.toString()}` : '';
+    const [a, b] = await Promise.all([fetch(`/api/print/manifests${suffix}`, { cache: 'no-store' }).then((r) => r.json()), fetch(`/api/print/dispositions${suffix}`, { cache: 'no-store' }).then((r) => r.json())]);
     setManifests(a.items || []);
     setDispositions(b.items || []);
-  }, []);
+  }, [plantId, productionLineId]);
   const selectBatchRow = useCallback((row: BatchRow) => {
     setSelectedRowId(row.id); setSkuCode(row.sku_code); setBatch(row.batch); setLevel(row.level);
     setGenerationBatchId(row.generation_batch_id); setQuantity(String(row.available_quantity));
@@ -67,12 +71,15 @@ export default function PrintCenterPage() {
   const loadBatchRows = useCallback(async (offset = 0) => {
     setLoadingRows(true);
     try {
-      const response = await fetch(`/api/print/batches?offset=${offset}`, { cache:'no-store' });
+      const params = new URLSearchParams({ offset: String(offset) });
+      if (plantId) params.set('plant_id', plantId);
+      if (productionLineId) params.set('production_line_id', productionLineId);
+      const response = await fetch(`/api/print/batches?${params.toString()}`, { cache:'no-store' });
       const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load generated labels');
       setBatchRows((current) => offset ? [...current, ...(body.items || [])] : body.items || []);
       setHasMoreRows(Boolean(body.has_more));
       setNextBatchOffset(Number(body.next_offset) || 0);
-      setScope(String(body.scope || ''));
+      setScope(`${String(body.scope || '')}:${plantId}:${productionLineId}`);
       if (!offset) {
         const params = new URLSearchParams(window.location.search);
         const preselected = (body.items || []).find((row: BatchRow) => row.generation_batch_id === params.get('generation_batch_id') && row.level === params.get('level'));
@@ -87,7 +94,7 @@ export default function PrintCenterPage() {
       }
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not load generated labels'); }
     finally { setLoadingRows(false); }
-  }, [selectBatchRow]);
+  }, [selectBatchRow, plantId, productionLineId]);
   useEffect(() => {
     if (!selectedRow || !scope) return;
     let active = true;
@@ -130,12 +137,6 @@ export default function PrintCenterPage() {
   useEffect(() => { if (!scope) return; void syncLocalQueue(); const onOnline = () => void syncLocalQueue(); window.addEventListener('online', onOnline); return () => window.removeEventListener('online', onOnline); }, [scope, syncLocalQueue]);
   useEffect(() => { if (!scope) return; try { const cached=JSON.parse(localStorage.getItem(`rxtrace:printers:${scope}`) || '[]'); if (!profiles.length && Array.isArray(cached)) setProfiles(cached); } catch { /* Local profile cache is optional. */ } }, [scope, profiles.length]);
   useEffect(() => { if (!scope || !profiles.length) return; try { localStorage.setItem(`rxtrace:printers:${scope}`,JSON.stringify(profiles)); } catch { /* Local cache is optional. */ } }, [scope,profiles]);
-  useEffect(() => {
-    if (!plantId) { setLines([]); setProductionLineId(''); setProductionLine(''); return; }
-    let active = true;
-    fetch(`/api/user/plants/lines?plant_id=${encodeURIComponent(plantId)}`, { cache:'no-store' }).then(async (response) => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load production lines'); if (active) setLines(body.items || []); }).catch(() => { if (active) setLines([]); });
-    return () => { active = false; };
-  }, [plantId]);
   const loadPrinters = useCallback(async () => {
     setAgentState('checking'); setMessage('');
     let healthResponded = false;
@@ -159,9 +160,8 @@ export default function PrintCenterPage() {
       setMessage('');
     }
     try { const response = await fetch('/api/print/printers', { cache:'no-store' }); const body = await response.json(); if (response.ok) setProfiles(body.items || []); } catch { /* profile list is optional until configured */ }
-    try { const response = await fetch('/api/print/plants', { cache:'no-store' }); const body = await response.json(); if (response.ok) setPlants(body.items || []); } catch { /* plants are optional for companies without plant setup */ }
   }, []);
-  useEffect(() => { refresh().catch(() => setMessage('Could not load print history.')); void loadBatchRows(); fetch('/api/print/options', { cache: 'no-store' }).then(async (response) => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load SKUs'); setSkus(body.items || []); }).catch(() => setMessage('Could not load company SKUs.')); loadPrinters(); }, [loadBatchRows, loadPrinters, refresh]);
+  useEffect(() => { setPrinterId(''); setSelectedRowId(''); refresh().catch(() => setMessage('Could not load print history.')); void loadBatchRows(); fetch('/api/print/options', { cache: 'no-store' }).then(async (response) => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load SKUs'); setSkus(body.items || []); }).catch(() => setMessage('Could not load company SKUs.')); loadPrinters(); }, [loadBatchRows, loadPrinters, refresh]);
   async function testSelectedPrinter(selectedPrinterId = printerId) {
     setBusy(true); setMessage('');
     try {
@@ -179,9 +179,13 @@ export default function PrintCenterPage() {
   useEffect(() => {
     if (!skuCode) { setBatches([]); setBatch(''); return; }
     let active = true; setCatalogBusy(true); if (!generationBatchId) { setBatch(''); setQuantity('1'); }
-    fetch(`/api/print/options?sku_code=${encodeURIComponent(skuCode)}${generationBatchId ? `&generation_batch_id=${encodeURIComponent(generationBatchId)}` : ''}`, { cache: 'no-store' }).then(async (response) => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load SKU batches'); if (active) setBatches(body.items || []); }).catch((error) => { if (active) setMessage(error instanceof Error ? error.message : 'Could not load SKU batches'); }).finally(() => { if (active) setCatalogBusy(false); });
+    const params = new URLSearchParams({ sku_code: skuCode });
+    if (generationBatchId) params.set('generation_batch_id', generationBatchId);
+    if (plantId) params.set('plant_id', plantId);
+    if (productionLineId) params.set('production_line_id', productionLineId);
+    fetch(`/api/print/options?${params.toString()}`, { cache: 'no-store' }).then(async (response) => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load SKU batches'); if (active) setBatches(body.items || []); }).catch((error) => { if (active) setMessage(error instanceof Error ? error.message : 'Could not load SKU batches'); }).finally(() => { if (active) setCatalogBusy(false); });
     return () => { active = false; };
-  }, [skuCode, generationBatchId]);
+  }, [skuCode, generationBatchId, plantId, productionLineId]);
   useEffect(() => { if (available > 0) setQuantity((current) => String(Math.min(Math.max(Number(current) || 1, 1), available))); else setQuantity('1'); }, [batch, level, available]);
 
   async function exportBatch() {
@@ -357,9 +361,8 @@ export default function PrintCenterPage() {
       <div><Label>Quantity</Label><Input type="number" min={1} max={available} value={quantity} onChange={(event)=>setQuantity(event.target.value)} disabled={!selectedRow}/></div>
       <div><Label>Template</Label><Select value={template} onValueChange={setTemplate}><SelectTrigger><SelectValue/></SelectTrigger><SelectContent><SelectItem value="standard-unit">Standard unit</SelectItem><SelectItem value="compact-sscc">Compact SSCC</SelectItem><SelectItem value="warehouse">Warehouse</SelectItem></SelectContent></Select></div>
       <div><Label>Format</Label><Select value={format} onValueChange={(value:string)=>setFormat(value as PrintFormat)}><SelectTrigger><SelectValue/></SelectTrigger><SelectContent>{(['PDF','PNG','JPG','ZPL','EPL','TXT','CSV'] as PrintFormat[]).map((item)=><SelectItem key={item} value={item}>{item}</SelectItem>)}</SelectContent></Select></div>
-      <div><Label>Plant</Label><Select value={plantId || 'none'} onValueChange={(value)=>{setPlantId(value==='none'?'':value);setProductionLineId('');setPrinterId('');}}><SelectTrigger><SelectValue placeholder="Select plant"/></SelectTrigger><SelectContent><SelectItem value="none">Select plant</SelectItem>{plants.map((item)=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></div>
-      <div><Label>Production line</Label><Select value={productionLineId || 'none'} onValueChange={(value)=>{setProductionLineId(value==='none'?'':value);setPrinterId('');}} disabled={!plantId}><SelectTrigger><SelectValue placeholder="Select line"/></SelectTrigger><SelectContent><SelectItem value="none">Select line</SelectItem>{lines.map((item)=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></div>
-      <div><Label>Printer</Label><Select value={printerId || 'none'} onValueChange={(value)=>setPrinterId(value==='none'?'':value)} disabled={!productionLineId || !agentRunning}><SelectTrigger><SelectValue placeholder="Select printer"/></SelectTrigger><SelectContent><SelectItem value="none">Select printer</SelectItem>{profiles.filter((item)=>item.plant_id===plantId && item.production_line_id===productionLineId).map((item)=><SelectItem key={item.id} value={item.id}>{item.printer_name} · {item.model || item.connection_type}</SelectItem>)}{printers.map((item)=><SelectItem key={item.name} value={item.name}>{item.name} · {item.model || 'Printer'}</SelectItem>)}</SelectContent></Select></div>
+      <div className="rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-600">Using shared context: {plants.find((item)=>item.id===plantId)?.name || 'Select a plant'} / {lines.find((item)=>item.id===productionLineId)?.name || 'Select a production line'}</div>
+      <div><Label>Printer</Label><Select value={printerId || 'none'} onValueChange={(value)=>setPrinterId(value==='none'?'':value)} disabled={!productionLineId || !agentRunning}><SelectTrigger><SelectValue placeholder="Select printer"/></SelectTrigger><SelectContent><SelectItem value="none">Select printer</SelectItem>{profiles.filter((item)=>item.plant_id===plantId && item.production_line_id===productionLineId).map((item)=><SelectItem key={item.id} value={item.id}>{item.printer_name} · {item.model || item.connection_type}</SelectItem>)}</SelectContent></Select></div>
       <div className="md:col-span-3 flex items-center gap-3 text-sm"><span>{agentState==='detected' ? 'Printer ready' : agentState==='no-printers' ? 'No printer found' : agentState==='checking' ? 'Looking for printers' : agentState==='online' ? 'Looking for printers' : 'Printer connection failed. Check the agent, then retry or download.'}</span><Button variant="outline" size="sm" onClick={()=>void loadPrinters()}>Refresh Printers</Button></div>
       {printers.length>0 && <div className="md:col-span-3 text-xs">{printers.map((item)=><div key={item.name}>{item.name} · {item.model || 'Unknown model'} · {item.type || 'Printer'} · {item.status || 'Unknown status'} · {item.connection_identifier || item.identifier || '—'} · {(item.supported_formats || []).join(', ').toUpperCase()}</div>)}</div>}
       <div className="md:col-span-3 flex gap-2"><Button disabled={busy || !selectedRow || Number(quantity)<1 || Number(quantity)>available} onClick={()=>void exportBatch()}>Download Label</Button><Button disabled={busy || !selectedRow || !plantId || !productionLineId || Number(quantity)<1 || Number(quantity)>available} onClick={()=>void sendToPrinter()}>Print</Button></div>

@@ -128,6 +128,19 @@ async function loadTraceDetails(companyId: string, row: TraceabilityRow, identif
   const master = masterId ? (await admin.from('unit_sku_master').select('sku_code,gtin,batch,expiry').eq('company_id', companyId).eq('id', masterId).maybeSingle()).data : null;
   const skuId = unit?.sku_id || box?.sku_id || carton?.sku_id || pallet?.sku_id || units[0]?.sku_id;
   const sku = !master && skuId ? (await admin.from('skus').select('sku_code').eq('company_id', companyId).eq('id', skuId).maybeSingle()).data : null;
+  const scopeRecord = unit || box || carton || pallet || units[0] || {};
+  let plantId = scopeRecord.plant_id || null;
+  let productionLineId = scopeRecord.production_line_id || null;
+  if ((!plantId || !productionLineId) && scopeRecord.generation_batch_id) {
+    const batchScope = (await admin.from('code_generation_batches').select('plant_id,production_line_id').eq('company_id', companyId).eq('id', scopeRecord.generation_batch_id).maybeSingle()).data;
+    plantId = plantId || batchScope?.plant_id || null;
+    productionLineId = productionLineId || batchScope?.production_line_id || null;
+  }
+  const [{ data: company }, { data: plant }, { data: line }] = await Promise.all([
+    admin.from('companies').select('company_name').eq('id', companyId).maybeSingle(),
+    plantId ? admin.from('plants').select('name').eq('company_id', companyId).eq('id', plantId).maybeSingle() : Promise.resolve({ data: null }),
+    plantId && productionLineId ? admin.from('plant_production_lines').select('name').eq('company_id', companyId).eq('plant_id', plantId).eq('id', productionLineId).maybeSingle() : Promise.resolve({ data: null }),
+  ]);
   const ssccs = [box?.sscc, carton?.sscc, pallet?.sscc, ...boxes.map((item) => item.sscc), ...cartons.map((item) => item.sscc)].filter(Boolean);
   const serials = units.map((item) => item.serial).filter(Boolean);
   const shipments = pallet?.id
@@ -144,6 +157,7 @@ async function loadTraceDetails(companyId: string, row: TraceabilityRow, identif
   });
   return {
     hierarchy: { unit, box, carton, pallet, boxes, cartons, units },
+    operational_context: { company: company?.company_name || null, plant: plant?.name || null, production_line: line?.name || null },
     product: { sku_code: master?.sku_code || sku?.sku_code || null, gtin: master?.gtin || units[0]?.gtin || null, batch: master?.batch || units[0]?.batch || null, expiry: master?.expiry || units[0]?.expiry || null },
     ssccs: [...new Set(ssccs)].map((value) => ({ value, ai00: `(00)${value}` })),
     timeline,
@@ -412,15 +426,11 @@ export async function GET(req: Request) {
       return fail("VALIDATION_ERROR", "code required", 400);
     }
 
-    if (!requestedCompanyId) {
-      return fail("VALIDATION_ERROR", "company_id required", 400);
-    }
-
-    if (!UUID_RE.test(requestedCompanyId)) {
+    if (requestedCompanyId && !UUID_RE.test(requestedCompanyId)) {
       return fail("VALIDATION_ERROR", "invalid company_id", 400);
     }
 
-    if (requestedCompanyId !== authCompanyId) {
+    if (requestedCompanyId && requestedCompanyId !== authCompanyId) {
       return fail("FORBIDDEN", "Forbidden", 403);
     }
 
@@ -438,7 +448,7 @@ export async function GET(req: Request) {
       identifiers.raw,
       identifiers.sscc,
       identifiers.serial,
-      requestedCompanyId,
+      authCompanyId,
     ]);
 
     const row = result.rows[0];

@@ -1,12 +1,17 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { canUseLine, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, canUsePlant, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 
 export async function GET(req: Request) {
   const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'shipment.create')) return NextResponse.json({ success: false, errors: ['Your role cannot view shipment pallets.'] }, { status: 403 });
   const admin = getSupabaseAdmin();
+  const params = new URL(req.url).searchParams;
+  const selectedPlantId = params.get('plant_id');
+  const selectedLineId = params.get('production_line_id');
+  if (selectedPlantId && !await canUsePlant(context, selectedPlantId)) return NextResponse.json({ success: false, errors: ['You do not have access to this plant.'] }, { status: 403 });
+  if (selectedLineId && (!selectedPlantId || !await canUseLine(context, selectedPlantId, selectedLineId))) return NextResponse.json({ success: false, errors: ['You do not have access to this production line.'] }, { status: 403 });
   const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
   let allowedPalletCodes: Set<string> | null = null;
   if (role !== 'company_admin') {
@@ -25,7 +30,10 @@ export async function GET(req: Request) {
       if (!events || events.length < 1000) break;
     }
   }
-  const { data: allPallets, error } = await admin.from('pallets').select('id,sscc,sku_id,created_at').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500);
+  let palletQuery = admin.from('pallets').select('id,sscc,sku_id,created_at,plant_id,production_line_id').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500);
+  if (selectedPlantId) palletQuery = palletQuery.eq('plant_id', selectedPlantId);
+  if (selectedLineId) palletQuery = palletQuery.eq('production_line_id', selectedLineId);
+  const { data: allPallets, error } = await palletQuery;
   if (error) return NextResponse.json({ success: false, errors: ['Unable to load pallets'] }, { status: 500 });
   const pallets = role === 'company_admin' ? allPallets || [] : (allPallets || []).filter((pallet: any) => allowedPalletCodes?.has(String(pallet.sscc)));
   const ids = (pallets || []).map((pallet: any) => pallet.id);

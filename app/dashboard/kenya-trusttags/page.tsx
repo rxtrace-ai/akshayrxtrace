@@ -9,6 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { useOperationalContext } from '@/components/layout/OperationalContextProvider';
 
 type ApiResult = Record<string, any>;
 type ExportRow = { id: string; file_type: string; file_name: string; adapter_version: string; checksum_sha256: string; row_count: number; status: string; request_id: string; sku_id: string | null; batch: string | null; shipment_id: string | null; created_by: string; created_at: string; download_count: number; last_downloaded_at?: string | null; metadata: Record<string, any> };
@@ -49,6 +50,7 @@ function saveText(name: string, text: string, type = 'text/csv;charset=utf-8') {
 function fileLabel(type: string) { return FILE_TYPES.find((item) => item.id === type)?.label || type; }
 
 export default function KenyaTrustTagsExchangePage() {
+  const { data: operationalContext, plantId, lineId } = useOperationalContext();
   const [data, setData] = useState<ApiResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState('');
@@ -74,14 +76,18 @@ export default function KenyaTrustTagsExchangePage() {
   const refresh = useCallback(async (requestedShipment?: string) => {
     setLoading(true);
     try {
-      const query = requestedShipment ? `?shipment_id=${encodeURIComponent(requestedShipment)}` : '';
+      const params = new URLSearchParams();
+      if (requestedShipment) params.set('shipment_id', requestedShipment);
+      if (plantId) params.set('plant_id', plantId);
+      if (lineId) params.set('production_line_id', lineId);
+      const query = params.size ? `?${params.toString()}` : '';
       const next = await responseJson(await fetch(`/api/kenya-trusttags/exchange${query}`, { cache: 'no-store' }));
       setData(next);
       setMapping({ ...(next.provider?.columns || {}), ...(next.fileProfile?.mapping || {}) });
       setError('');
     } catch (caught) { setError(readableError(caught, 'Could not load Kenya / TrustTags Exchange.')); }
     finally { setLoading(false); }
-  }, []);
+  }, [plantId, lineId]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -234,6 +240,7 @@ export default function KenyaTrustTagsExchangePage() {
 
   return <div className="mx-auto max-w-7xl space-y-6 p-1">
     <header className="space-y-1"><h1 className="text-3xl font-semibold">Kenya / TrustTags Exchange</h1><p className="text-sm text-gray-600">Validate serialized product hierarchy, generate exchange files, manually upload them to TrustTags, then reconcile its response file.</p></header>
+    <p className="rounded-md bg-slate-50 px-3 py-2 text-sm text-slate-600">Using {operationalContext?.company?.name || 'your company'} · {operationalContext?.plants?.find((plant) => plant.id === plantId)?.name || 'all permitted plants'} · {operationalContext?.lines?.find((line) => line.id === lineId)?.name || 'all permitted lines'}.</p>
     {error && <Alert variant="destructive"><AlertTriangle className="h-4 w-4" /><AlertDescription>{error}</AlertDescription></Alert>}
     {message && <Alert className="border-emerald-300 bg-emerald-50"><CheckCircle2 className="h-4 w-4 text-emerald-700" /><AlertDescription>{message}</AlertDescription></Alert>}
     {loading && <Alert><AlertDescription>Loading company adapter profile and exchange history…</AlertDescription></Alert>}

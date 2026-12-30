@@ -44,11 +44,17 @@ async function byForeignIds(admin: SupabaseClient, table: string, columns: strin
   return result;
 }
 
-export async function listExchangeOptions(admin: SupabaseClient, companyId: string) {
+export async function listExchangeOptions(admin: SupabaseClient, companyId: string, plantId?: string | null, productionLineId?: string | null) {
+  let labelQuery = admin.from('labels_units').select('sku_id,gtin,batch,mfd,expiry,plant_id,production_line_id').eq('company_id', companyId).order('created_at', { ascending: false });
+  if (plantId) labelQuery = labelQuery.eq('plant_id', plantId);
+  if (productionLineId) labelQuery = labelQuery.eq('production_line_id', productionLineId);
+  let shipmentQuery = admin.from('shipments').select('id,shipment_number,status,country_code,plant_id,production_line_id,destination_name,created_at').eq('company_id', companyId).order('created_at', { ascending: false }).limit(200);
+  if (plantId) shipmentQuery = shipmentQuery.eq('plant_id', plantId);
+  if (productionLineId) shipmentQuery = shipmentQuery.eq('production_line_id', productionLineId);
   const [skus, labels, shipments, profiles, mappings, adapterProfiles] = await Promise.all([
     allRows((from, to) => admin.from('skus').select('id,sku_code,sku_name,gtin').eq('company_id', companyId).is('deleted_at', null).order('sku_name').range(from, to), 20000, 'exchange_options.skus'),
-    allRows((from, to) => admin.from('labels_units').select('sku_id,gtin,batch,mfd,expiry').eq('company_id', companyId).order('created_at', { ascending: false }).range(from, to), 100000, 'exchange_options.labels_units'),
-    admin.from('shipments').select('id,shipment_number,status,country_code,plant_id,destination_name,created_at').eq('company_id', companyId).order('created_at', { ascending: false }).limit(200),
+    allRows((from, to) => labelQuery.range(from, to), 100000, 'exchange_options.labels_units'),
+    shipmentQuery,
     admin.from('company_compliance_profiles').select('enabled,config,profile_key').eq('company_id', companyId).eq('country_code', 'KE').order('updated_at', { ascending: false }).limit(1).maybeSingle(),
     admin.from('regulatory_file_profiles').select('column_mapping,profile_version').eq('company_id', companyId).eq('country_code', 'KE').eq('provider_key', 'trusttags-file').order('created_at', { ascending: false }).limit(1).maybeSingle(),
     admin.from('regulatory_adapter_profiles').select('id,profile_key,adapter_version,enabled,configuration,updated_at').eq('company_id', companyId).eq('country_code', 'KE').order('created_at', { ascending: false }).limit(1).maybeSingle(),

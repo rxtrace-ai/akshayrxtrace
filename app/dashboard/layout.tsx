@@ -5,6 +5,7 @@ import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { supabaseServer } from "@/lib/supabase/server";
 import { resolveCompanyForUser } from "@/lib/company/resolve";
 import OperationalContextBar from '@/components/layout/OperationalContextBar';
+import { OperationalContextProvider } from '@/components/layout/OperationalContextProvider';
 
 export default async function DashboardLayout({
   children,
@@ -32,6 +33,7 @@ export default async function DashboardLayout({
     redirect("/onboarding/company-setup?reason=complete_profile");
   }
   return (
+    <OperationalContextProvider>
     <div className="flex h-screen bg-[linear-gradient(180deg,#062C2D_0%,#083B3C_100%)]">
       <Sidebar />
       <div className="flex flex-col flex-1">
@@ -40,5 +42,6 @@ export default async function DashboardLayout({
         <main className="flex-1 overflow-y-auto bg-[#F3F8F8] p-6">{children}</main>
       </div>
     </div>
+    </OperationalContextProvider>
   );
 }

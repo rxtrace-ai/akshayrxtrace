@@ -8,7 +8,8 @@ import { computeGs1CheckDigit } from '@/app/lib/sscc';
 import { checkUserIdempotency, hashRequestBody, storeUserIdempotencyResponse } from '@/lib/user/idempotency';
 import { createCodeGenerationBatch, updateCodeGenerationBatch } from '@/lib/codeGeneration/batches';
 import { phase1Context, hasPermission } from '@/lib/phase1/auth';
-import { recordPermissionDenied } from '@/lib/audit';
+import { recordPermissionDenied, writeAuditEvent } from '@/lib/audit';
+import { resolveOperationalContext } from '@/lib/phase1/operationalContext';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -246,8 +247,12 @@ async function generate(req: Request) {
       sscc_company_prefix,
       sscc_extension_digit,
     } = body;
-    const operationalPlantId = typeof body?.plant_id === 'string' ? body.plant_id : null;
-    const operationalLineId = typeof body?.production_line_id === 'string' ? body.production_line_id : null;
+    const requestedPlantId = typeof body?.plant_id === 'string' ? body.plant_id : null;
+    const requestedLineId = typeof body?.production_line_id === 'string' ? body.production_line_id : null;
+    const resolvedScope = await resolveOperationalContext(req, { plantId: requestedPlantId, lineId: requestedLineId, requirePlant: true, requireLine: true });
+    if (!resolvedScope.operationalContext) return resolvedScope.response!;
+    const operationalPlantId = resolvedScope.operationalContext.plantId;
+    const operationalLineId = resolvedScope.operationalContext.lineId;
 
     const legacyFieldsProvided = LEGACY_SSCC_FIELDS.filter((field) => body?.[field] !== undefined);
     if (legacyFieldsProvided.length > 0) {
@@ -572,7 +577,7 @@ async function generate(req: Request) {
         const children = insertedBoxes.filter((box: any) => box.carton_id === carton.id);
         if (!children.length) return null;
         return {
-          company_id: authCompanyId, production_line_id: operationalLineId, event_type: 'aggregation', event_time: eventTime,
+          company_id: authCompanyId, plant_id: operationalPlantId, production_line_id: operationalLineId, event_type: 'aggregation', event_time: eventTime,
           business_step: 'urn:epcglobal:cbv:bizstep:packing', disposition: 'urn:epcglobal:cbv:disp:in_progress',
           request_id: `sscc-aggregation:${batchLogId}:carton:${carton.id}`, correlation_id: batchLogId,
           created_by: user.id,
@@ -582,7 +587,7 @@ async function generate(req: Request) {
             parentID: `https://id.gs1.org/00/${carton.sscc}`,
             childEPCs: children.map((box: any) => `https://id.gs1.org/00/${box.sscc}`),
             ilmd: { lotNumber: sku.batch, itemExpirationDate: sku.expiry },
-            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId, 'rxtrace:operatorId': user.id,
+            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId, 'rxtrace:productionLineId': operationalLineId, 'rxtrace:operatorId': user.id,
             'rxtrace:deviceId': null, 'rxtrace:requestId': `sscc-aggregation:${batchLogId}:carton:${carton.id}`,
             'rxtrace:parentCode': carton.sscc, 'rxtrace:parentLevel': 'carton',
             'rxtrace:sscc': carton.sscc, 'rxtrace:ssccWithAi': `(00)${carton.sscc}`,
@@ -595,7 +600,7 @@ async function generate(req: Request) {
         const children = insertedCartons.filter((carton: any) => carton.pallet_id === pallet.id);
         if (!children.length) return null;
         return {
-          company_id: authCompanyId, production_line_id: operationalLineId, event_type: 'aggregation', event_time: eventTime,
+          company_id: authCompanyId, plant_id: operationalPlantId, production_line_id: operationalLineId, event_type: 'aggregation', event_time: eventTime,
           business_step: 'urn:epcglobal:cbv:bizstep:packing', disposition: 'urn:epcglobal:cbv:disp:in_progress',
           request_id: `sscc-aggregation:${batchLogId}:pallet:${pallet.id}`, correlation_id: batchLogId,
           created_by: user.id,
@@ -605,7 +610,7 @@ async function generate(req: Request) {
             parentID: `https://id.gs1.org/00/${pallet.sscc}`,
             childEPCs: children.map((carton: any) => `https://id.gs1.org/00/${carton.sscc}`),
             ilmd: { lotNumber: sku.batch, itemExpirationDate: sku.expiry },
-            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId, 'rxtrace:operatorId': user.id,
+            'rxtrace:companyId': authCompanyId, 'rxtrace:plantId': operationalPlantId, 'rxtrace:productionLineId': operationalLineId, 'rxtrace:operatorId': user.id,
             'rxtrace:deviceId': null, 'rxtrace:requestId': `sscc-aggregation:${batchLogId}:pallet:${pallet.id}`,
             'rxtrace:parentCode': pallet.sscc, 'rxtrace:parentLevel': 'pallet',
             'rxtrace:sscc': pallet.sscc, 'rxtrace:ssccWithAi': `(00)${pallet.sscc}`,
@@ -635,6 +640,20 @@ async function generate(req: Request) {
         pallet_count: palletCount,
       },
     });
+
+    try {
+      const ssccs = [...insertedBoxes, ...insertedCartons, ...insertedPallets].map((row: any) => String(row.sscc));
+      await writeAuditEvent({
+        context, action: 'generation.sscc.created', result: 'success', resourceType: 'generation_batch',
+        resourceId: batchLogId, plantId: operationalPlantId, productionLineId: operationalLineId,
+        request: req, requestId: idempotency.kind === 'ok' ? idempotency.key : null,
+        newState: { sku_code: sku.skuCode, batch: sku.batch, quantity: ssccs.length, packaging_level: { boxes: boxCount, cartons: cartonCount, pallets: palletCount } },
+        metadata: { ssccs, sku_code: sku.skuCode, batch: sku.batch },
+      });
+    } catch {
+      await rollbackGeneration();
+      throw new Error('Generation audit event could not be saved; SSCC labels were rolled back for a safe retry.');
+    }
 
     const response = successResponse({
       batch_no: batchNo,

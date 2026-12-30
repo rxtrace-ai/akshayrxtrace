@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { canUseLine, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, canUsePlant, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
 import { filterAcceptedUnitLabels } from '@/lib/printCenter/selection';
 import { buildPrintBatchRows } from '@/lib/printCenter/batchRows';
 
@@ -14,12 +14,18 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const offset = Math.max(0, Math.min(100000, Number(url.searchParams.get('offset')) || 0));
   const generationBatchId = url.searchParams.get('generation_batch_id');
+  const plantId = url.searchParams.get('plant_id');
+  const lineId = url.searchParams.get('production_line_id');
+  if (plantId && !await canUsePlant(context, plantId)) return NextResponse.json({ error: 'You do not have access to this plant.' }, { status: 403 });
+  if (lineId && (!plantId || !await canUseLine(context, plantId, lineId))) return NextResponse.json({ error: 'You do not have access to this production line.' }, { status: 403 });
   const limit = 50;
   let query = admin.from('code_generation_batches')
     .select('id,generation_family,sku_code_snapshot,gtin_snapshot,product_batch_snapshot,generated_qty,created_at,status,plant_id,production_line_id')
     .eq('company_id', context.companyId).in('status', ['SUCCESS','PARTIAL_FAILED'])
     .order('created_at', { ascending: false }).range(offset, offset + limit);
   if (generationBatchId) query = query.eq('id', generationBatchId);
+  if (plantId) query = query.eq('plant_id', plantId);
+  if (lineId) query = query.eq('production_line_id', lineId);
   const { data: batches, error } = await query;
   if (error) return NextResponse.json({ error: 'Unable to load generated batches' }, { status: 500 });
   const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
