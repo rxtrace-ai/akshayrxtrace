@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
+import { clearSsccGenerationAttempt, createSsccGenerationAttempt, markSsccGenerationAttemptUncertain, readSsccGenerationAttempt, type SsccGenerationAttempt } from '@/lib/codeGeneration/ssccAttempt';
 import { saveAs } from 'file-saver';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -151,7 +152,7 @@ function exportGeneratedSsccCsv(labels: SSCCLabel[]) {
 }
 
 export default function SSCCCodeGenerationPage() {
-  const pendingRequest = useRef<{ body: string; key: string } | null>(null);
+  const pendingRequest = useRef<SsccGenerationAttempt | null>(null);
   const { data: entitlementSummary, loading: subscriptionLoading } = useSubscriptionSummary();
   const generationDecision = entitlementSummary?.decisions?.generation;
   const subscriptionActive = entitlementSummary?.subscriptionStatus?.status === 'active';
@@ -186,8 +187,33 @@ export default function SSCCCodeGenerationPage() {
   const [profileCompleted, setProfileCompleted] = useState<boolean | null>(null);
   const [loadingMaster, setLoadingMaster] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    const saved = readSsccGenerationAttempt(window.localStorage);
+    if (!saved) return;
+    pendingRequest.current = { ...saved, outcome: 'uncertain' };
+    setActiveRequestId(saved.requestId);
+    try {
+      const body = JSON.parse(saved.body);
+      setForm((current) => ({
+        ...current,
+        unitSkuMasterId: String(body.unit_sku_master_id || current.unitSkuMasterId),
+        unitsPerBox: Number(body.units_per_box) || current.unitsPerBox,
+        boxesPerCarton: Number(body.boxes_per_carton) || current.boxesPerCarton,
+        cartonsPerPallet: Number(body.cartons_per_pallet) || current.cartonsPerPallet,
+        numberOfPallets: Number(body.number_of_pallets) || current.numberOfPallets,
+        codeType: normalizeLabelCodeType(body.code_type),
+        generateBox: body.generate_box === true,
+        generateCarton: body.generate_carton === true,
+        generatePallet: body.generate_pallet === true,
+        complianceAck: body.compliance_ack === true,
+      }));
+    } catch {}
+    setError('A previous SSCC request has an uncertain result. Retry the saved request with the same request ID before starting another generation.');
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -245,7 +271,6 @@ export default function SSCCCodeGenerationPage() {
 
   function update<K extends keyof SSCCFormState>(key: K, value: SSCCFormState[K]) {
     if (key === 'unitSkuMasterId') {
-      pendingRequest.current = null;
       setError(null);
       setSuccess(null);
     }
@@ -270,73 +295,103 @@ export default function SSCCCodeGenerationPage() {
     });
   }
 
-  async function handleGenerate() {
+  async function handleGenerate(retry = false) {
     setError(null);
     setSuccess(null);
 
-    if (!canGenerate) {
+    if (!retry && pendingRequest.current) {
+      setError('A previous SSCC request has an uncertain result. Retry the saved request with the same request ID before starting another generation.');
+      return;
+    }
+    if (!retry && !canGenerate) {
       setError(generationBlockMessage);
       return;
     }
-    if (!selectedSkuValid) {
+    if (!retry && !selectedSkuValid) {
       setError('A valid GTIN is required for SSCC generation.');
       return;
     }
-    if (!form.complianceAck) {
+    if (!retry && !form.complianceAck) {
       setError('You must confirm compliance to generate SSCC codes.');
       return;
     }
-    if (!form.generateBox && !form.generateCarton && !form.generatePallet) {
+    if (!retry && !form.generateBox && !form.generateCarton && !form.generatePallet) {
       setError('Please select at least one SSCC level (Box, Carton, or Pallet).');
       return;
     }
-    if (form.generateCarton && !form.generateBox) {
+    if (!retry && form.generateCarton && !form.generateBox) {
       setError('Carton generation requires Box generation in the same request.');
       return;
     }
-    if (form.generatePallet && (!form.generateBox || !form.generateCarton)) {
+    if (!retry && form.generatePallet && (!form.generateBox || !form.generateCarton)) {
       setError('Pallet generation requires Box and Carton generation in the same request.');
       return;
     }
-    if (singleLimitError) {
+    if (!retry && singleLimitError) {
       setError(singleLimitError);
       return;
     }
 
+    let attempt: SsccGenerationAttempt | null = null;
     try {
       setLoading(true);
-      let scope: { plant_id?: string | null; line_id?: string | null } = {};
-      try { scope = JSON.parse(window.localStorage.getItem('rxtrace:operational-context') || '{}'); } catch { scope = {}; }
-      if (!scope.plant_id || !scope.line_id) throw new Error('Select an assigned plant and production line in the work area above before generating SSCCs.');
-      const requestBody = JSON.stringify({
-        unit_sku_master_id: selectedSkuMaster.id,
-        units_per_box: form.unitsPerBox,
-        boxes_per_carton: form.boxesPerCarton,
-        cartons_per_pallet: form.cartonsPerPallet,
-        number_of_pallets: form.numberOfPallets,
-        generate_box: form.generateBox,
-        generate_carton: form.generateCarton,
-        generate_pallet: form.generatePallet,
-        code_type: form.codeType,
-        compliance_ack: true,
-        plant_id: scope.plant_id,
-        production_line_id: scope.line_id,
-      });
-      if (pendingRequest.current?.body !== requestBody) {
-        pendingRequest.current = { body: requestBody, key: createIdempotencyKey() };
+      if (retry) {
+        attempt = pendingRequest.current || readSsccGenerationAttempt(window.localStorage);
+        if (!attempt) throw new Error('The saved SSCC request is unavailable. Start a new generation request.');
+      } else {
+        let scope: { plant_id?: string | null; line_id?: string | null } = {};
+        try { scope = JSON.parse(window.localStorage.getItem('rxtrace:operational-context') || '{}'); } catch { scope = {}; }
+        if (!scope.plant_id || !scope.line_id) throw new Error('Select an assigned plant and production line in the work area above before generating SSCCs.');
+        const requestBody = {
+          unit_sku_master_id: selectedSkuMaster!.id,
+          units_per_box: form.unitsPerBox,
+          boxes_per_carton: form.boxesPerCarton,
+          cartons_per_pallet: form.cartonsPerPallet,
+          number_of_pallets: form.numberOfPallets,
+          generate_box: form.generateBox,
+          generate_carton: form.generateCarton,
+          generate_pallet: form.generatePallet,
+          code_type: form.codeType,
+          compliance_ack: true,
+          plant_id: scope.plant_id,
+          production_line_id: scope.line_id,
+        };
+        const created = createSsccGenerationAttempt(window.localStorage, requestBody, createIdempotencyKey);
+        attempt = markSsccGenerationAttemptUncertain(window.localStorage, created);
+        pendingRequest.current = attempt;
       }
-      const idempotencyKey = pendingRequest.current.key;
+      const requestInput = JSON.parse(attempt.body);
+      const requestSku = skuMasters.find((item) => item.id === requestInput.unit_sku_master_id);
+      if (!requestSku) throw new Error('The SKU Master record for the saved request is not available yet. Retry after the SKU list loads.');
+      pendingRequest.current = markSsccGenerationAttemptUncertain(window.localStorage, attempt);
+      attempt = pendingRequest.current;
+      setActiveRequestId(attempt.requestId);
       const res = await fetch('/api/sscc/generate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Idempotency-Key': idempotencyKey,
+          'Idempotency-Key': attempt.requestId,
         },
-        body: requestBody,
+        body: attempt.body,
       });
 
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(getApiErrorMessage(out, 'Unable to generate SSCC codes right now. Please retry.'));
+      let parsed: any = null;
+      try { parsed = await res.json(); } catch {}
+      const out = parsed || {};
+      if (!res.ok) {
+        const uncertain = ['OPERATION_IN_PROGRESS', 'OPERATION_RECONCILIATION_REQUIRED', 'OPERATION_UNAVAILABLE'].includes(out?.error?.code)
+          || res.status >= 500 || parsed === null;
+        if (uncertain) {
+          pendingRequest.current = markSsccGenerationAttemptUncertain(window.localStorage, attempt);
+          setActiveRequestId(attempt.requestId);
+        } else {
+          clearSsccGenerationAttempt(window.localStorage);
+          pendingRequest.current = null;
+          setActiveRequestId(null);
+        }
+        setError(getApiErrorMessage(out, 'Unable to generate SSCC codes right now. Please retry.'));
+        return;
+      }
 
       const data = out?.data ?? out;
       const allItems: Array<any> = [
@@ -345,29 +400,36 @@ export default function SSCCCodeGenerationPage() {
         ...((Array.isArray(data?.pallets) ? data.pallets : []).map((item: any) => ({ ...item, level: 'PALLET' as GenerationLevel }))),
       ];
 
+      if (out?.success !== true || allItems.length === 0) throw new Error('SSCC generation returned an incomplete result. Retry the saved request to reconcile it.');
+
       const nextLabels: SSCCLabel[] = allItems.map((item, index) => ({
-        id: String(item?.id ?? `${selectedSkuMaster.id}-${Date.now()}-${index}`),
+        id: String(item?.id ?? `${requestSku.id}-${Date.now()}-${index}`),
         sscc: String(item?.sscc ?? ''),
         ssccWithAi: String(item?.sscc_with_ai ?? `(00)${String(item?.sscc ?? '')}`),
         level: item.level,
-        skuCode: selectedSkuMaster.sku_code,
-        codeType: normalizeLabelCodeType(form.codeType),
+        skuCode: requestSku.sku_code,
+        codeType: normalizeLabelCodeType(requestInput.code_type),
         generationBatchId: String(out?.data?.generation_batch_id || out?.generation_batch_id || ''),
-        gtin: selectedSkuMaster.gtin,
-        batch: selectedSkuMaster.batch,
-        expiry: selectedSkuMaster.expiry,
+        gtin: requestSku.gtin,
+        batch: requestSku.batch,
+        expiry: requestSku.expiry,
       }));
 
+      clearSsccGenerationAttempt(window.localStorage);
       pendingRequest.current = null;
+      setActiveRequestId(null);
       setLabels((prev) => [...prev, ...nextLabels]);
       const levelBreakdown = [
-        form.generateBox ? `${Array.isArray(data?.boxes) ? data.boxes.length : 0} Box` : null,
-        form.generateCarton ? `${Array.isArray(data?.cartons) ? data.cartons.length : 0} Carton` : null,
-        form.generatePallet ? `${Array.isArray(data?.pallets) ? data.pallets.length : 0} Pallet` : null,
+        requestInput.generate_box ? `${Array.isArray(data?.boxes) ? data.boxes.length : 0} Box` : null,
+        requestInput.generate_carton ? `${Array.isArray(data?.cartons) ? data.cartons.length : 0} Carton` : null,
+        requestInput.generate_pallet ? `${Array.isArray(data?.pallets) ? data.pallets.length : 0} Pallet` : null,
       ].filter(Boolean).join(', ');
       setSuccess(`Generated ${nextLabels.length} SSCC code(s) successfully${out?.data?.batch_no ? ` in batch ${out.data.batch_no}` : ''}${levelBreakdown ? ` (${levelBreakdown})` : ''}.`);
     } catch (err: any) {
-      pendingRequest.current = null;
+      if (attempt) {
+        pendingRequest.current = markSsccGenerationAttemptUncertain(window.localStorage, attempt);
+        setActiveRequestId(attempt.requestId);
+      }
       setError(err?.message || 'Unable to generate SSCC codes right now. Please retry.');
     } finally {
       setLoading(false);
@@ -438,7 +500,11 @@ export default function SSCCCodeGenerationPage() {
       {error && (
         <Alert variant="destructive">
           <AlertCircle className="h-4 w-4" />
-          <AlertDescription>{error}</AlertDescription>
+          <AlertDescription>
+            {error}
+            {activeRequestId && <span className="mt-1 block font-mono text-xs">Request ID: {activeRequestId}</span>}
+            {activeRequestId && <Button type="button" variant="outline" size="sm" className="mt-2" disabled={loading || loadingMaster} onClick={() => void handleGenerate(true)}>Retry saved request</Button>}
+          </AlertDescription>
         </Alert>
       )}
 
@@ -625,7 +691,7 @@ export default function SSCCCodeGenerationPage() {
 
               <Button
                 type="button"
-                onClick={handleGenerate}
+                onClick={() => void handleGenerate(false)}
                 disabled={loading || loadingMaster || !canGenerate || !selectedSkuValid || !form.complianceAck || !!singleLimitError || profileCompleted === false}
                 className="w-full bg-blue-600 hover:bg-blue-700"
               >

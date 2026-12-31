@@ -7,7 +7,7 @@ vi.mock('@/lib/phase1/auth', () => ({
   canUseLine: async () => true,
   permissionError: () => Response.json({ error: 'Forbidden' }, { status: 403 }),
 }));
-vi.mock('@/lib/codeGeneration/reconcile', () => ({ reconcileUnitAttempt: mocks.reconcile }));
+vi.mock('@/lib/codeGeneration/reconcile', () => ({ reconcileGenerationAttempt: mocks.reconcile }));
 import { generationOperation } from './operation';
 
 let rows: Map<string, any>;
@@ -119,7 +119,9 @@ describe('generation operation claims', () => {
     const generate = vi.fn().mockResolvedValueOnce(Response.json({ success: false }, { status: 500 }))
       .mockResolvedValueOnce(Response.json({ success: true, items: [{ serial: 'one' }] }));
     const post = generationOperation('unit_create', generate);
-    expect((await post(request())).status).toBe(500);
+    const failed = await post(request());
+    expect(failed.status).toBe(409);
+    expect((await failed.json()).error.code).toBe('GENERATION_FAILED');
     const retry = await post(request());
     expect(retry.status).toBe(409);
     expect((await retry.json()).error.code).toBe('REQUEST_ALREADY_FAILED');
@@ -219,6 +221,53 @@ describe('generation operation claims', () => {
     mocks.reconcile.mockResolvedValue({ kind: 'uncertain' });
     expect((await post(request())).status).toBe(503);
     expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('closes a fully refunded stale unit failure and accepts a new request ID for the next batch', async () => {
+    const key = 'f9e2c57e-9ecc-4d69-9455-75a1b3390f91';
+    const body = { quantity: 2, plant_id: 'plant-a', production_line_id: 'line-a' };
+    rows.set(`company-a:${key}`, {
+      id: 'old-unit', company_id: 'company-a', actor_id: 'user-a', endpoint: 'unit_create', request_id: key,
+      request_hash: (await import('@/lib/user/idempotency')).hashRequestBody(body), state: 'processing',
+      created_at: new Date(Date.now() - 21 * 60 * 1000).toISOString(), lease_at: null,
+    });
+    mocks.reconcile.mockResolvedValueOnce({ kind: 'failed' });
+    const generate = vi.fn(async () => Response.json({ success: true, items: [{ serial: 'fresh-unit' }] }));
+    const post = generationOperation('unit_create', generate);
+    const response = await post(request(key, body));
+    expect(response.status).toBe(409);
+    expect((await response.json()).error.code).toBe('GENERATION_FAILED');
+    expect(rows.get(`company-a:${key}`).state).toBe('failed');
+    expect((await post(request(key, body))).status).toBe(409);
+    expect((await post(request('fresh-unit-request', body))).status).toBe(200);
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers a committed SSCC result after a lost response without generating again', async () => {
+    const payload = { success: true, data: { generation_batch_id: 'sscc-batch', boxes: [{ id: 'box-a', sscc: '0001' }] } };
+    mocks.reconcile.mockResolvedValue({ kind: 'complete', status: 200, payload });
+    const generate = vi.fn(async () => Response.json({ success: false }, { status: 500 }));
+    const post = generationOperation('sscc_generate', generate);
+    const first = await post(request('sscc-lost-response'));
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ ...payload, request_id: 'sscc-lost-response' });
+    expect((await post(request('sscc-lost-response'))).status).toBe(200);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(rows.get('company-a:sscc-lost-response').state).toBe('completed');
+  });
+
+  it('allows only one active SSCC worker for concurrent duplicate requests', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const generate = vi.fn(async () => { await gate; return Response.json({ success: true }); });
+    const post = generationOperation('sscc_generate', generate);
+    const first = post(request('sscc-concurrent'));
+    await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(1));
+    const duplicate = await post(request('sscc-concurrent'));
+    expect(duplicate.status).toBe(409);
+    release();
+    expect((await first).status).toBe(200);
+    expect(generate).toHaveBeenCalledTimes(1);
   });
   it('rejects a payload request ID that differs from the header', async () => {
     const generate = vi.fn();
