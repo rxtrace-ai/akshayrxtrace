@@ -20,7 +20,18 @@ export function deviceSummary(config, overrides = {}) {
     firmware: config.firmware || null,
     supported_formats: Array.isArray(config.supported_formats) ? config.supported_formats : [],
     status,
-    last_seen_at: overrides.last_seen_at || config.last_seen_at || new Date().toISOString(),
+    configured: overrides.configured ?? config.configured ?? true,
+    detected: overrides.detected ?? config.detected ?? false,
+    connected: overrides.connected ?? config.connected ?? false,
+    enabled: overrides.enabled ?? config.enabled ?? true,
+    protocol: config.protocol || null,
+    connection_details: config.connection_details && typeof config.connection_details === 'object' ? config.connection_details : {},
+    parameters: config.parameters && typeof config.parameters === 'object' ? config.parameters : {},
+    company_id: config.company_id || null,
+    plant_id: config.plant_id || null,
+    production_line_id: config.production_line_id || null,
+    last_seen_at: overrides.last_seen_at || config.last_seen_at || null,
+    last_test_at: overrides.last_test_at || config.last_test_at || null,
     error_code: overrides.error_code ?? config.error_code ?? null,
     friendly_error: overrides.friendly_error ?? config.friendly_error ?? null,
   };
@@ -33,14 +44,14 @@ export class HardwareAdapter {
     this.config = { ...config, category, device_id: String(config.device_id || config.id || config.name || crypto.randomUUID()) };
     this.lastSeenAt = null;
     this.status = config.status || (config.requires_model_protocol ? 'model_protocol_required' : 'unknown');
-    this.errorCode = config.requires_model_protocol ? 'MODEL_PROTOCOL_REQUIRED' : null;
-    this.friendlyError = config.requires_model_protocol ? 'Model protocol required' : null;
+    this.errorCode = config.error_code || (config.requires_model_protocol ? 'MODEL_PROTOCOL_REQUIRED' : 'ADAPTER_NOT_CONFIGURED');
+    this.friendlyError = config.friendly_error || (config.requires_model_protocol ? 'Model protocol required' : 'Not configured. No model-specific adapter is installed for this device.');
   }
 
   getCapabilities() {
     return {
       category: this.config.category,
-      operations: ['discover', 'connect', 'disconnect', 'getStatus', 'testConnection', 'print', 'scan', 'readInput', 'writeOutput', 'start', 'stop', 'reset'],
+      operations: this.config.adapter_type === 'simulator' ? ['discover', 'connect', 'disconnect', 'getStatus', 'testConnection', 'print', 'scan', 'readInput', 'writeOutput', 'start', 'stop', 'reset'] : ['discover', 'getStatus', 'testConnection'],
       formats: this.config.supported_formats || FORMAT_DEFAULTS[this.config.adapter_type] || [],
       adapter_type: this.config.adapter_type || 'generic',
       protocol_required: Boolean(this.config.requires_model_protocol),
@@ -58,8 +69,8 @@ export class HardwareAdapter {
     return this.#error('ADAPTER_NOT_CONFIGURED', 'This device has no model-specific connection adapter configured.');
   }
 
-  async disconnect() { this.status = 'offline'; return { ok: true, device: this.getStatus() }; }
-  getStatus() { return deviceSummary(this.config, { status: this.status, error_code: this.errorCode, friendly_error: this.friendlyError, last_seen_at: this.lastSeenAt }); }
+  async disconnect() { this.config.connected = false; this.status = 'offline'; return { ok: true, device: this.getStatus() }; }
+  getStatus() { return deviceSummary(this.config, { status: this.status, connected: this.config.connected === true && this.status === 'online', error_code: this.errorCode, friendly_error: this.friendlyError, last_seen_at: this.lastSeenAt }); }
   async testConnection() { return this.config.requires_model_protocol ? this.#error('MODEL_PROTOCOL_REQUIRED', 'Model protocol required') : this.#error('ADAPTER_NOT_CONFIGURED', 'This device has no model-specific connection adapter configured.'); }
   async print() { return this.#error('ADAPTER_NOT_CONFIGURED', 'Printing requires a configured printer adapter. Download a print file and print manually.'); }
   async scan() { return this.#error('ADAPTER_NOT_CONFIGURED', 'Scanning requires a configured scanner adapter.'); }
@@ -86,9 +97,9 @@ export class SimulatorAdapter extends HardwareAdapter {
     this.outputs = new Map();
   }
 
-  async connect() { this.status = 'online'; this.lastSeenAt = new Date().toISOString(); return { ok: true, device: this.getStatus() }; }
-  async disconnect() { this.status = 'offline'; return { ok: true, device: this.getStatus() }; }
-  async testConnection() { this.lastSeenAt = new Date().toISOString(); this.status = 'online'; return { ok: true, connected: true, device: this.getStatus() }; }
+  async connect() { this.config.connected = true; this.status = 'online'; this.lastSeenAt = new Date().toISOString(); return { ok: true, device: this.getStatus() }; }
+  async disconnect() { this.config.connected = false; this.status = 'offline'; return { ok: true, device: this.getStatus() }; }
+  async testConnection() { this.lastSeenAt = new Date().toISOString(); this.status = 'online'; this.config.connected = true; return { ok: true, connected: true, device: this.getStatus() }; }
   async print(job = {}) {
     const format = String(job.format || '').toLowerCase();
     const supported = this.config.supported_formats || [];
@@ -153,6 +164,17 @@ export function createGenericPrinterAdapters(profiles = []) {
     firmware: profile.firmware,
     supported_formats: profile.supported_formats || profile.formats || [],
     status: profile.status || 'unknown',
-    requires_model_protocol: ['cij', 'tij'].includes(String(profile.printer_type || '').toLowerCase()) && !profile.protocol,
+    configured: true,
+    detected: false,
+    connected: false,
+    enabled: profile.is_active !== false,
+    protocol: profile.protocol || null,
+    connection_details: {
+      ip_address: profile.ip_address || null,
+      port: profile.port || null,
+      local_identifier: profile.local_identifier || null,
+      baud_rate: profile.baud_rate || null,
+    },
+    requires_model_protocol: ['cij', 'tij'].includes(String(profile.printer_type || '').toLowerCase()),
   }));
 }

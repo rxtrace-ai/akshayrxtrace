@@ -10,6 +10,10 @@ The agent binds to `127.0.0.1` and does not expose a printer, PLC or reject mech
 
 ## Install and run on Windows
 
+For a workstation install, download **RxTrace-Line-Agent-Setup.exe** from Hardware Integration and run it as the Windows account that owns the printer queues. The setup bundles Node.js 24.x, asks for the exact RxTrace dashboard origin, starts the agent for the current Windows user, and preserves its local data during an upgrade. A separate Node.js or npm installation is not required for this packaged setup.
+
+The installer keeps app files in `%LOCALAPPDATA%\Programs\RxTrace\LineAgent` and persistent agent data in `%LOCALAPPDATA%\RxTrace\LineAgent`. If an existing agent already uses the documented data directory or the legacy `%USERPROFILE%\.rxtrace-line-agent` directory, setup reuses that directory so pairing and pending events remain available.
+
 Install Node.js 24 and check out the RxTrace app on the production workstation. Set the exact dashboard origin and a user-owned data directory before starting the service:
 
 ```powershell
@@ -25,8 +29,8 @@ For a service installation, install NSSM on the workstation, set `NSSM_PATH` to 
 ## Pair a production line
 
 1. Apply the Phase 6.1 migration.
-2. In RxTrace, open **Hardware Integration**, select the current plant and line, and generate a one-time pairing code. It expires after ten minutes.
-3. With the dashboard open on the workstation, pair the local agent from the page. Pairing is performed over HTTPS to that dashboard’s origin.
+2. In RxTrace, open **Hardware Integration** and select the current plant and line.
+3. Choose **Connect Agent**. The dashboard creates and submits a one-time pairing code directly to the local agent; normal users do not need to copy or view it. Pairing is performed over HTTPS to that dashboard’s exact origin.
 4. The agent is assigned to the company, plant and production line encoded in the pairing code. It stores an installation ID and random token locally. A code can be redeemed only once.
 
 Company and line scope comes from the authenticated RxTrace session. The agent cannot choose or change its tenant scope after pairing.
@@ -39,9 +43,9 @@ Company and line scope comes from the authenticated RxTrace session. The agent c
 
 ## Adapter framework and device discovery
 
-`adapters.mjs` defines the hardware adapter contract: `discover`, `connect`, `disconnect`, `getStatus`, `testConnection`, `print`, `scan`, `readInput`, `writeOutput`, `start`, `stop`, `reset`, `getCapabilities` and `getDiagnostics`. Device status includes ID, manufacturer, model, connection type, firmware, supported formats, status, last-seen time, error code and a friendly error.
+`adapters.mjs` defines the hardware adapter contract: `discover`, `connect`, `disconnect`, `getStatus`, `testConnection`, `print`, `scan`, `readInput`, `writeOutput`, `start`, `stop`, `reset`, `getCapabilities` and `getDiagnostics`. Device status includes detected, configured and tested-connected flags, scope, ID, manufacturer, model, connection type, firmware, supported formats, last-seen time, error code and a friendly error.
 
-Windows printer queues are discovered through the installed Windows driver list. Generic local device profiles can be registered using `POST /api/devices`. Set `RXTRACE_AGENT_SIMULATOR=1` to expose a label printer, USB scanner, PLC, sensor, encoder, rejector and HMI simulator for foundation work. Simulator results are marked as simulated and are not reported as real hardware.
+Windows printer queues are discovered through the installed Windows driver list. Discovery is read-only: it does not print, poll a PLC, read a sensor, scan a barcode or actuate a rejector. Line-scoped local device profiles can be registered or updated using `POST /api/devices`; updates include manufacturer, model, protocol, connection details and category parameters. The same POST endpoint accepts `action: "set_enabled"` to enable or disable a saved profile. `POST /api/device-test` runs a read-only queue or TCP reachability check for supported printer connections. TCP reachability is reported as a transport check and sends no printer data. Other categories remain **Not configured** until a model-specific adapter exists. Set `RXTRACE_AGENT_SIMULATOR=1` to expose a label printer, USB scanner, PLC, sensor, encoder, rejector and HMI simulator for foundation work. Simulator results are marked as simulated and are not reported as real hardware.
 
 CIJ and TIJ devices use generic adapter slots. When their protocol is not configured, the agent returns **Model protocol required** and does not claim a live connection. Manual file output remains available. A customer-specific model/protocol adapter can be added after the printer make, model and protocol are known.
 
@@ -56,10 +60,10 @@ All endpoints are loopback-only and apply the exact-origin allowlist.
 | `POST /api/sync` | Retry pending signed uploads |
 | `POST /api/unpair` | Clear local credentials when no events are waiting |
 | `GET /api/devices` | Discovered and configured device inventory |
-| `POST /api/devices/discover` | Discover devices and queue discovery events |
-| `POST /api/devices` | Save a generic local device profile |
+| `POST /api/devices/discover` | Safely list Windows queues and sync detected queue details when paired |
+| `POST /api/devices` | Save or update a scoped device profile |
 | `GET /api/device-status?device_id=...` | Device status |
-| `POST /api/device-test` | Test an adapter connection |
+| `POST /api/device-test` | Run an explicit read-only connection test where supported |
 | `POST /api/jobs` | Send a loaded print job; supports the existing Print Center formats |
 | `POST /api/scan-events` | Queue scan and verification events |
 | `POST /api/aggregation-events` | Queue accepted aggregation events |

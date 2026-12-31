@@ -1,0 +1,7 @@
+{
+  "installerVersion": "1.0.1",
+  "agentVersion": "1.3.0",
+  "nodeVersion": "24.24.0",
+  "architecture": "x64",
+  "minimumWindows": "Windows 10 x64 (version 1803 or later) or Windows 11 x64"
+}

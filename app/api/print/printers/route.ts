@@ -7,7 +7,9 @@ export async function GET(req: Request) {
   const { context, response } = await phase1Context(false, req);
   if (!context) return response!;
   if (!hasPermission(context, 'print.execute') && !hasPermission(context, 'audit.view')) return NextResponse.json({ error: 'Your role cannot view printer profiles.' }, { status: 403 });
-  const { data, error } = await getSupabaseAdmin().from('print_printer_profiles').select('*').eq('company_id', context.companyId).eq('is_active', true).order('plant_id').order('production_line').order('printer_name');
+  let query = getSupabaseAdmin().from('print_printer_profiles').select('*').eq('company_id', context.companyId).order('plant_id').order('production_line').order('printer_name');
+  if (new URL(req.url).searchParams.get('include_inactive') !== 'true' || !hasPermission(context, 'print.manage')) query = query.eq('is_active', true);
+  const { data, error } = await query;
   if (error) return NextResponse.json({ error: 'Unable to load printer profiles' }, { status: 500 });
   const items: any[] = [];
   for (const item of data || []) if (await canUsePlant(context, item.plant_id) && await canUseLine(context, item.plant_id, item.production_line_id)) items.push(item);
@@ -69,7 +71,7 @@ export async function PATCH(req: Request) {
   if (!existing) return NextResponse.json({ error:'Printer profile is unavailable in this company' }, { status:404 });
   if (!await canUseLine(context, existing.plant_id, existing.production_line_id)) return NextResponse.json({ error:'Production line access denied' }, { status:403 });
   const patch: Record<string, unknown> = { updated_at:new Date().toISOString() };
-  if (body?.is_active === false) patch.is_active = false;
+  if (typeof body?.is_active === 'boolean') patch.is_active = body.is_active;
   if (['connected','failed','offline'].includes(status)) { patch.last_connection_status = status; patch.last_connection_at = new Date().toISOString(); }
   if (body?.edit === true) {
     const name = String(body.printer_name || existing.printer_name).trim();
