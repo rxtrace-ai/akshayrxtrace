@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { phase1Context, canUsePlant, canUseLine, hasPermission, getCurrentUserRole, canAccessGenerationBatch } from '@/lib/phase1/auth';
 import { isEveryPalletHierarchyComplete, isShipmentHierarchyComplete } from '@/lib/traceability/shipment';
-import { invalidPalletProductIds, validateShipmentHierarchy, type ShipmentContentSnapshot, type ShipmentSkuBatch } from '@/lib/traceability/shipment-documents';
+import { invalidPalletProductIds, shipmentLotIdentityKey, shipmentProductIdentityKey, validateShipmentHierarchy, type ShipmentContentSnapshot, type ShipmentSkuBatch } from '@/lib/traceability/shipment-documents';
 import { resolveOperationalContext } from '@/lib/phase1/operationalContext';
 import { KENYA_DEFAULT_PROFILE, validateKenyaBatch } from '@/lib/compliance/kenya';
 
@@ -131,7 +131,7 @@ export async function POST(req: Request) {
   const productKeysByPallet = new Map<string, Set<string>>();
   const lotKeysByPallet = new Map<string, Set<string>>();
   for (const palletId of palletIds) productKeysByPallet.set(palletId, new Set());
-  const addProductKey = (palletId: string, item: any) => productKeysByPallet.get(palletId)?.add(item.unit_sku_master_id ? `master:${item.unit_sku_master_id}` : item.sku_id ? `sku:${item.sku_id}` : 'unlinked');
+  const addProductKey = (palletId: string, item: any) => productKeysByPallet.get(palletId)?.add(shipmentProductIdentityKey(item));
   for (const pallet of pallets || []) addProductKey(String(pallet.id), pallet);
   for (const carton of cartons || []) {
     const palletId = String(carton.pallet_id); addProductKey(palletId, carton);
@@ -140,7 +140,7 @@ export async function POST(req: Request) {
       for (const unit of unitsByBox.get(String(box.id)) || []) {
         addProductKey(palletId, unit);
         const lots = lotKeysByPallet.get(palletId) || new Set<string>();
-        lots.add(`${unit.gtin || ''}|${unit.batch || ''}|${unit.mfd || ''}|${unit.expiry || ''}`); lotKeysByPallet.set(palletId, lots);
+        lots.add(shipmentLotIdentityKey(unit)); lotKeysByPallet.set(palletId, lots);
       }
     }
   }

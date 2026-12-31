@@ -72,6 +72,14 @@ export function validateShipmentHierarchy(input: {
   return issues;
 }
 
+export function shipmentProductIdentityKey(item: { unit_sku_master_id?: string | null; sku_id?: string | null }) {
+  return item.unit_sku_master_id ? `master:${item.unit_sku_master_id}` : item.sku_id ? `sku:${item.sku_id}` : 'unlinked';
+}
+
+export function shipmentLotIdentityKey(item: { gtin?: string | null; batch?: string | null; mfd?: string | null; expiry?: string | null }) {
+  return `${item.gtin || ''}|${item.batch || ''}|${item.mfd || ''}|${item.expiry || ''}`;
+}
+
 export function invalidPalletProductIds(productKeys: ReadonlyMap<string, ReadonlySet<string>>, lotKeys: ReadonlyMap<string, ReadonlySet<string>>) {
   return [...productKeys.entries()].filter(([palletId, products]) => products.has('unlinked') || products.size !== 1 || (lotKeys.get(palletId)?.size || 0) !== 1).map(([palletId]) => palletId);
 }

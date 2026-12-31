@@ -12,7 +12,7 @@ function validSscc(body17: string) {
   return `${body17}${(10 - (sum % 10)) % 10}`;
 }
 
-describe('Phase 3.2 packaging integrity migration', () => {
+describe('Phase 3.2 packaging integrity with restored routines and DATE expiry', () => {
   let db: PGlite;
   beforeAll(async () => {
     db = new PGlite();
@@ -25,10 +25,10 @@ describe('Phase 3.2 packaging integrity migration', () => {
       CREATE TABLE boxes(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, carton_id uuid, pallet_id uuid, sku_id uuid, unit_sku_master_id uuid, sscc text, sscc_with_ai text);
       CREATE TABLE cartons(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, pallet_id uuid, sku_id uuid, unit_sku_master_id uuid, sscc text, sscc_with_ai text);
       CREATE TABLE pallets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, sku_id uuid, unit_sku_master_id uuid, sscc text, sscc_with_ai text);
-      CREATE TABLE labels_units(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, box_id uuid, sku_id uuid, unit_sku_master_id uuid, gtin text, batch text, expiry text, serial text);
+      CREATE TABLE labels_units(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, box_id uuid, sku_id uuid, unit_sku_master_id uuid, gtin text, batch text, expiry date, serial text);
       CREATE TABLE aggregation_sessions(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, plant_id uuid, parent_level text NOT NULL, parent_code text NOT NULL, status text NOT NULL DEFAULT 'open', expected_child_count integer, updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(company_id,id), CONSTRAINT aggregation_sessions_status_check CHECK(status IN ('open','reconciled','submitted','cancelled')));
       CREATE TABLE aggregation_scan_events(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, session_id uuid, scan_status text NOT NULL, CONSTRAINT aggregation_scan_events_scan_status_check CHECK(scan_status IN ('accepted','duplicate','wrong_level','wrong_batch','invalid')));
-      CREATE TABLE shipment_pallets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, pallet_id uuid NOT NULL);
+      CREATE TABLE shipment_pallets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, pallet_id uuid NOT NULL, released_at timestamptz);
       CREATE TABLE traceability_events(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, shipment_id uuid, event_type text NOT NULL, event_time timestamptz NOT NULL, business_step text NOT NULL, disposition text NOT NULL, request_id text NOT NULL, correlation_id text, payload jsonb NOT NULL, created_by uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(company_id,event_type,request_id));
       CREATE FUNCTION phase0_aggregate(p_company_id uuid,p_level text,p_parent_code text,p_child_codes text[]) RETURNS integer LANGUAGE plpgsql AS $$
       DECLARE parent_id uuid; affected integer; BEGIN
@@ -39,10 +39,24 @@ describe('Phase 3.2 packaging integrity migration', () => {
       END $$;
     `);
     await db.exec(readFileSync('supabase/migrations/20261231010000_phase32_packaging_audit.sql', 'utf8'));
+    // Simulate the deployed schema where Phase 3.2 exists but its Phase 0 dependency is missing.
+    await db.exec('DROP FUNCTION public.phase0_aggregate(uuid,text,text,text[])');
+    await db.exec(readFileSync('supabase/migrations/20270120030000_restore_phase0_aggregate.sql', 'utf8'));
+    await db.exec(readFileSync('supabase/migrations/20270120040000_fix_aggregation_expiry_type.sql', 'utf8'));
   }, 30000);
   afterAll(async () => { await db?.close(); });
 
-  it('adds a valid unit link and trace event once, including on idempotent retry', async () => {
+  it('restores execution to service_role while denying client roles', async () => {
+    const result = await db.query<{ service_role: boolean; anon: boolean; authenticated: boolean }>(`
+      SELECT
+        has_function_privilege('service_role', 'public.phase0_aggregate(uuid,text,text,text[])', 'EXECUTE') AS service_role,
+        has_function_privilege('anon', 'public.phase0_aggregate(uuid,text,text,text[])', 'EXECUTE') AS anon,
+        has_function_privilege('authenticated', 'public.phase0_aggregate(uuid,text,text,text[])', 'EXECUTE') AS authenticated
+    `);
+    expect(result.rows).toEqual([{ service_role: true, anon: false, authenticated: false }]);
+  });
+
+  it('adds a valid unit link and persists DATE expiry in one trace event, including on retry', async () => {
     const box = validSscc('00012345678901234');
     await db.query('INSERT INTO companies(id) VALUES ($1)', [company]);
     await db.query('INSERT INTO skus(id,company_id,sku_code) VALUES ($1,$2,$3)', [sku, company, 'SKU-A']);
@@ -54,10 +68,19 @@ describe('Phase 3.2 packaging integrity migration', () => {
     const retry = await db.query('SELECT public.phase1_aggregate_with_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS data', args);
     const linked = await db.query('SELECT box_id FROM labels_units WHERE serial=$1', ['UNIT-1']);
     const events = await db.query("SELECT count(*)::int AS count FROM traceability_events WHERE event_type='aggregation'");
+    const eventExpiry = await db.query<{ child_expiry: string; product_expiry: string; item_expiration_date: string }>(`
+      SELECT
+        payload->'rxtrace:children'->0->>'expiry' AS child_expiry,
+        payload->'rxtrace:product'->>'expiry' AS product_expiry,
+        payload->'ilmd'->>'itemExpirationDate' AS item_expiration_date
+      FROM traceability_events
+      WHERE event_type='aggregation' AND request_id='request-1'
+    `);
     expect((first.rows[0] as any).data).toMatchObject({ duplicate: false, child_count: 1 });
     expect((retry.rows[0] as any).data).toMatchObject({ duplicate: true, child_count: 1 });
     expect((linked.rows[0] as any).box_id).toBeTruthy();
     expect((events.rows[0] as any).count).toBe(1);
+    expect(eventExpiry.rows).toEqual([{ child_expiry: '2027-12-31', product_expiry: '2027-12-31', item_expiration_date: '2027-12-31' }]);
     await expect(db.query('SELECT public.phase1_aggregate_with_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)', [company, 'unit', box, ['UNIT-1'], 'ADD', null, 'request-1-new', actor, 'device-1', null, '2026-12-27T10:00:30Z'])).rejects.toThrow(/ALREADY_AGGREGATED/);
     const removed = await db.query('SELECT public.phase1_aggregate_with_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS data', [company, 'unit', box, ['UNIT-1'], 'DELETE', 'damaged packaging', 'request-1-remove', actor, 'device-1', null, '2026-12-27T10:01:00Z']);
     expect((removed.rows[0] as any).data).toMatchObject({ duplicate: false, child_count: 1 });
@@ -88,6 +111,11 @@ describe('Phase 3.2 packaging integrity migration', () => {
     const palletId = (linkedCarton.rows[0] as any).pallet_id;
     await db.query('INSERT INTO shipment_pallets(company_id,pallet_id) VALUES ($1,$2)', [company, palletId]);
     await expect(db.query("SELECT public.phase1_aggregate_with_event($1,'carton',$2,$3,'DELETE','shipment locked','deagg-after-shipment',$4,'device-1',NULL,$5)", [company, pallet, [carton], actor, '2026-12-27T10:02:00Z'])).rejects.toThrow(/SHIPPED_HIERARCHY_LOCKED/);
+    await db.query('UPDATE shipment_pallets SET released_at=$3 WHERE company_id=$1 AND pallet_id=$2', [company, palletId, '2026-12-27T10:03:00Z']);
+    const released = await db.query("SELECT public.phase1_aggregate_with_event($1,'carton',$2,$3,'DELETE','reused after receipt','deagg-after-release',$4,'device-1',NULL,$5) AS data", [company, pallet, [carton], actor, '2026-12-27T10:03:00Z']);
+    expect((released.rows[0] as any).data).toMatchObject({ duplicate: false, child_count: 1 });
+    const releasedLink = await db.query('SELECT pallet_id FROM cartons WHERE sscc=$1', [carton]);
+    expect((releasedLink.rows[0] as any).pallet_id).toBeNull();
   });
 
   it('rejects a different batch/master without leaving a child link', async () => {

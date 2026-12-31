@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { canUseLine, canUsePlant, hasPermission, normalizeEnterpriseRole, phase1Context } from '@/lib/phase1/auth';
+import { invalidPalletProductIds, shipmentLotIdentityKey, shipmentProductIdentityKey, validateShipmentHierarchy } from '@/lib/traceability/shipment-documents';
 
 export async function GET(req: Request) {
   const { context, response } = await phase1Context(false, req);
@@ -30,7 +31,7 @@ export async function GET(req: Request) {
       if (!events || events.length < 1000) break;
     }
   }
-  let palletQuery = admin.from('pallets').select('id,sscc,sku_id,created_at,plant_id,production_line_id').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500);
+  let palletQuery = admin.from('pallets').select('id,sscc,sku_id,unit_sku_master_id,created_at,plant_id,production_line_id').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(500);
   if (selectedPlantId) palletQuery = palletQuery.eq('plant_id', selectedPlantId);
   if (selectedLineId) palletQuery = palletQuery.eq('production_line_id', selectedLineId);
   const { data: allPallets, error } = await palletQuery;
@@ -55,7 +56,7 @@ export async function GET(req: Request) {
   if (boxesError) return NextResponse.json({ success: false, errors: ['Unable to check carton hierarchy'] }, { status: 500 });
   const boxIds = (boxes || []).map((item: any) => item.id);
   const { data: units, error: unitsError } = boxIds.length
-    ? await admin.from('labels_units').select('id,box_id,sku_id,unit_sku_master_id,gtin,batch,expiry').eq('company_id', context.companyId).in('box_id', boxIds)
+    ? await admin.from('labels_units').select('id,box_id,sku_id,unit_sku_master_id,gtin,batch,mfd,expiry').eq('company_id', context.companyId).in('box_id', boxIds)
     : { data: [], error: null };
   if (unitsError) return NextResponse.json({ success: false, errors: ['Unable to check unit hierarchy'] }, { status: 500 });
   const items = available.map((pallet: any) => {
@@ -63,19 +64,17 @@ export async function GET(req: Request) {
     const palletCartonIds = new Set(palletCartons.map((item: any) => item.id));
     const palletBoxes = (boxes || []).filter((item: any) => palletCartonIds.has(item.carton_id));
     const palletBoxIds = new Set(palletBoxes.map((item: any) => item.id));
-    const unitCount = (units || []).filter((item: any) => palletBoxIds.has(item.box_id)).length;
     const palletUnits = (units || []).filter((item: any) => palletBoxIds.has(item.box_id));
     const productRows = [pallet, ...palletCartons, ...palletBoxes, ...palletUnits];
-    const identities = new Set(productRows.map((item: any) => item.unit_sku_master_id ? `master:${item.unit_sku_master_id}` : item.sku_id ? `sku:${item.sku_id}` : 'unlinked'));
-    const lots = new Set(palletUnits.map((item: any) => `${item.gtin || ''}|${item.batch || ''}|${item.expiry || ''}`));
-    const reasons: string[] = [];
-    if (!palletCartons.length) reasons.push('No cartons are linked to this pallet.');
-    if (!palletBoxes.length) reasons.push('No boxes are linked under its cartons.');
-    if (!unitCount) reasons.push('No units are linked under its boxes.');
-    if (identities.has('unlinked')) reasons.push('Contains unlinked SKU or product records.');
-    if (identities.size > 1 || lots.size > 1) reasons.push('Contains mixed SKU, GTIN, batch, or expiry data.');
+    const hierarchyIssues = validateShipmentHierarchy({ palletIds: [String(pallet.id)], cartons: palletCartons, boxes: palletBoxes, units: palletUnits });
+    const productKeys = new Set(productRows.map(shipmentProductIdentityKey));
+    const lotKeys = new Set(palletUnits.map(shipmentLotIdentityKey));
+    const incompatible = invalidPalletProductIds(new Map([[String(pallet.id), productKeys]]), new Map([[String(pallet.id), lotKeys]])).length > 0;
+    const reasons = hierarchyIssues.map((issue) => issue.message);
+    if (incompatible && productKeys.has('unlinked')) reasons.push('Contains unlinked SKU or product records.');
+    else if (incompatible) reasons.push('Contains mixed SKU, GTIN, batch, or expiry data.');
     const product = palletUnits[0] || productRows.find((item: any) => item.unit_sku_master_id || item.sku_id) || {};
-    return { ...pallet, counts: { cartons: palletCartons.length, boxes: palletBoxes.length, units: unitCount }, complete: reasons.length === 0, reasons, product: { sku_id: product.sku_id || null, unit_sku_master_id: product.unit_sku_master_id || null, gtin: product.gtin || null, batch: product.batch || null, expiry: product.expiry || null } };
+    return { ...pallet, counts: { cartons: palletCartons.length, boxes: palletBoxes.length, units: palletUnits.length }, complete: reasons.length === 0, reasons, product: { sku_id: product.sku_id || null, unit_sku_master_id: product.unit_sku_master_id || null, gtin: product.gtin || null, batch: product.batch || null, expiry: product.expiry || null } };
   });
   return NextResponse.json({ success: true, data: { items }, errors: [] });
 }
