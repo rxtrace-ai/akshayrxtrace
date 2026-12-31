@@ -16,6 +16,38 @@ CREATE TABLE IF NOT EXISTS public.shipment_number_counters (
   PRIMARY KEY (company_id, shipment_day)
 );
 
+-- Seed counters from shipment numbers already using the generated format.
+-- next_value stores the last number used once a counter exists, so the first
+-- post-migration shipment advances to the next unused number for that day.
+WITH matched AS (
+  SELECT s.company_id, (m.parts)[1] AS day_text, (m.parts)[2] AS sequence_text
+  FROM public.shipments AS s
+  CROSS JOIN LATERAL (SELECT regexp_match(s.shipment_number, '^RX-([0-9]{8})-([0-9]{6,19})$') AS parts) AS m
+  WHERE m.parts IS NOT NULL
+), valid AS (
+  SELECT company_id, day_text,
+    CASE
+      WHEN day_text <> '00000000'
+        AND substring(day_text, 5, 2) BETWEEN '01' AND '12'
+        AND substring(day_text, 7, 2) BETWEEN '01' AND '31'
+      THEN to_date(day_text, 'YYYYMMDD')
+    END AS shipment_day,
+    sequence_text::numeric AS sequence_value
+  FROM matched
+), daily_max AS (
+  SELECT company_id, shipment_day, max(sequence_value)::bigint AS last_value
+  FROM valid
+  WHERE shipment_day IS NOT NULL
+    AND sequence_value <= 9223372036854775807::numeric
+    AND to_char(shipment_day, 'YYYYMMDD') = day_text
+  GROUP BY company_id, shipment_day
+)
+INSERT INTO public.shipment_number_counters(company_id, shipment_day, next_value)
+SELECT company_id, shipment_day, greatest(last_value, 1)
+FROM daily_max
+ON CONFLICT (company_id, shipment_day) DO UPDATE
+  SET next_value = greatest(public.shipment_number_counters.next_value, EXCLUDED.next_value);
+
 UPDATE public.shipments AS s
 SET content_snapshot = jsonb_build_object(
   'version', 1,
@@ -113,6 +145,119 @@ CREATE TRIGGER shipment_content_snapshot_immutable
   BEFORE UPDATE ON public.shipments
   FOR EACH ROW EXECUTE FUNCTION public.keep_shipment_content_snapshot_immutable();
 
+CREATE OR REPLACE FUNCTION public.prevent_shipped_packaging_mutation()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $function$
+DECLARE
+  old_company_id uuid;
+  new_company_id uuid;
+  old_pallet_id uuid;
+  new_pallet_id uuid;
+  hierarchy_changed boolean := true;
+BEGIN
+  -- Newly generated rows are usually not parented yet and cannot already be
+  -- present in shipment_pallets. Keep that high-volume insert path lock-free.
+  IF TG_OP = 'INSERT' THEN
+    IF TG_TABLE_NAME = 'pallets' THEN RETURN NEW;
+    ELSIF TG_TABLE_NAME = 'cartons' AND NEW.pallet_id IS NULL THEN RETURN NEW;
+    ELSIF TG_TABLE_NAME = 'boxes' AND NEW.carton_id IS NULL AND NEW.pallet_id IS NULL THEN RETURN NEW;
+    ELSIF TG_TABLE_NAME = 'labels_units' AND NEW.box_id IS NULL THEN RETURN NEW;
+    END IF;
+  END IF;
+
+  IF TG_OP <> 'INSERT' THEN old_company_id := OLD.company_id; END IF;
+  IF TG_OP <> 'DELETE' THEN new_company_id := NEW.company_id; END IF;
+
+  -- Ordinary packaging data edits do not change hierarchy membership. Keep
+  -- them serializable with shipment snapshots, but do not reject them merely
+  -- because the row belongs to a pallet in an active shipment.
+  IF TG_OP = 'UPDATE' THEN
+    IF TG_TABLE_NAME = 'pallets' THEN
+      hierarchy_changed := NEW.company_id IS DISTINCT FROM OLD.company_id;
+    ELSIF TG_TABLE_NAME = 'cartons' THEN
+      hierarchy_changed := NEW.company_id IS DISTINCT FROM OLD.company_id OR NEW.pallet_id IS DISTINCT FROM OLD.pallet_id;
+    ELSIF TG_TABLE_NAME = 'boxes' THEN
+      hierarchy_changed := NEW.company_id IS DISTINCT FROM OLD.company_id OR NEW.carton_id IS DISTINCT FROM OLD.carton_id OR NEW.pallet_id IS DISTINCT FROM OLD.pallet_id;
+    ELSIF TG_TABLE_NAME = 'labels_units' THEN
+      hierarchy_changed := NEW.company_id IS DISTINCT FROM OLD.company_id OR NEW.box_id IS DISTINCT FROM OLD.box_id;
+    END IF;
+  END IF;
+
+  -- Match the company lock used by shipment creation and aggregation so a
+  -- packaging mutation either completes before the snapshot check or sees the
+  -- newly created shipment assignment and is rejected.
+  PERFORM c.id
+  FROM public.companies AS c
+  WHERE c.id = ANY (ARRAY[old_company_id, new_company_id])
+  ORDER BY c.id
+  FOR UPDATE;
+
+  IF NOT hierarchy_changed THEN RETURN NEW; END IF;
+
+  IF TG_TABLE_NAME = 'pallets' THEN
+    IF TG_OP <> 'INSERT' THEN old_pallet_id := OLD.id; END IF;
+    IF TG_OP <> 'DELETE' THEN new_pallet_id := NEW.id; END IF;
+  ELSIF TG_TABLE_NAME = 'cartons' THEN
+    IF TG_OP <> 'INSERT' THEN old_pallet_id := OLD.pallet_id; END IF;
+    IF TG_OP <> 'DELETE' THEN new_pallet_id := NEW.pallet_id; END IF;
+  ELSIF TG_TABLE_NAME = 'boxes' THEN
+    IF TG_OP <> 'INSERT' THEN
+      SELECT coalesce(c.pallet_id, OLD.pallet_id) INTO old_pallet_id
+      FROM (SELECT 1) AS one_row
+      LEFT JOIN public.cartons AS c ON c.company_id = OLD.company_id AND c.id = OLD.carton_id;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+      SELECT coalesce(c.pallet_id, NEW.pallet_id) INTO new_pallet_id
+      FROM (SELECT 1) AS one_row
+      LEFT JOIN public.cartons AS c ON c.company_id = NEW.company_id AND c.id = NEW.carton_id;
+    END IF;
+  ELSIF TG_TABLE_NAME = 'labels_units' THEN
+    IF TG_OP <> 'INSERT' THEN
+      SELECT coalesce(c.pallet_id, b.pallet_id) INTO old_pallet_id
+      FROM public.boxes AS b
+      LEFT JOIN public.cartons AS c ON c.company_id = b.company_id AND c.id = b.carton_id
+      WHERE b.company_id = OLD.company_id AND b.id = OLD.box_id;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+      SELECT coalesce(c.pallet_id, b.pallet_id) INTO new_pallet_id
+      FROM public.boxes AS b
+      LEFT JOIN public.cartons AS c ON c.company_id = b.company_id AND c.id = b.carton_id
+      WHERE b.company_id = NEW.company_id AND b.id = NEW.box_id;
+    END IF;
+  END IF;
+
+  IF (old_pallet_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM public.shipment_pallets AS sp
+        WHERE sp.company_id = old_company_id AND sp.pallet_id = old_pallet_id AND sp.released_at IS NULL
+      )) OR (new_pallet_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM public.shipment_pallets AS sp
+        WHERE sp.company_id = new_company_id AND sp.pallet_id = new_pallet_id AND sp.released_at IS NULL
+      )) THEN
+    RAISE EXCEPTION 'SHIPMENT_CONTENT_LOCKED' USING ERRCODE = '55000';
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END
+$function$;
+REVOKE ALL ON FUNCTION public.prevent_shipped_packaging_mutation() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS shipment_pallets_content_immutable ON public.pallets;
+CREATE TRIGGER shipment_pallets_content_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON public.pallets
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_shipped_packaging_mutation();
+DROP TRIGGER IF EXISTS shipment_cartons_content_immutable ON public.cartons;
+CREATE TRIGGER shipment_cartons_content_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON public.cartons
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_shipped_packaging_mutation();
+DROP TRIGGER IF EXISTS shipment_boxes_content_immutable ON public.boxes;
+CREATE TRIGGER shipment_boxes_content_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON public.boxes
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_shipped_packaging_mutation();
+DROP TRIGGER IF EXISTS shipment_units_content_immutable ON public.labels_units;
+CREATE TRIGGER shipment_units_content_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON public.labels_units
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_shipped_packaging_mutation();
+
 CREATE OR REPLACE FUNCTION public.create_shipment_with_pallets(
   p_company_id uuid,
   p_plant_id uuid,
@@ -142,6 +287,8 @@ DECLARE
   generated_number text;
   generated_id uuid := gen_random_uuid();
   snapshot_value jsonb;
+  live_hierarchy jsonb;
+  requested_hierarchy jsonb;
 BEGIN
   IF p_company_id IS NULL OR p_created_by IS NULL OR p_shipment_date IS NULL
      OR nullif(btrim(p_request_id), '') IS NULL OR nullif(btrim(p_request_hash), '') IS NULL
@@ -167,6 +314,69 @@ BEGIN
   SELECT count(*) INTO owned_pallet_count FROM public.pallets
   WHERE company_id = p_company_id AND id = ANY(p_pallet_ids) AND generation_batch_id IS NOT NULL;
   IF owned_pallet_count <> cardinality(p_pallet_ids) THEN RAISE EXCEPTION 'SHIPMENT_PALLET_UNAVAILABLE' USING ERRCODE = '23503'; END IF;
+
+  IF jsonb_typeof(p_content_snapshot->'pallets') IS DISTINCT FROM 'array'
+     OR EXISTS (
+       SELECT 1 FROM jsonb_array_elements(p_content_snapshot->'pallets') AS pallet_entry(value)
+       WHERE jsonb_typeof(pallet_entry.value->'cartons') IS DISTINCT FROM 'array'
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(pallet_entry.value->'cartons') AS carton_entry(value)
+            WHERE jsonb_typeof(carton_entry.value->'boxes') IS DISTINCT FROM 'array'
+               OR EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(carton_entry.value->'boxes') AS box_entry(value)
+                 WHERE jsonb_typeof(box_entry.value->'unitIds') IS DISTINCT FROM 'array'
+               )
+          )
+     ) THEN
+    RAISE EXCEPTION 'INVALID_SHIPMENT_HIERARCHY_SNAPSHOT' USING ERRCODE = '22023';
+  END IF;
+
+  -- The API builds document content before calling this function. Recheck its
+  -- pallet/carton/box/unit relationships while holding the company lock so an
+  -- aggregation committed between that read and this call cannot leave a stale
+  -- immutable snapshot attached to the shipment.
+  SELECT coalesce(jsonb_agg(jsonb_build_object('id', h.pallet_id, 'cartons', h.cartons) ORDER BY h.pallet_id), '[]'::jsonb)
+  INTO live_hierarchy
+  FROM (
+    SELECT p.id::text AS pallet_id,
+      coalesce((
+        SELECT jsonb_agg(jsonb_build_object('id', c.id::text, 'boxes', coalesce((
+          SELECT jsonb_agg(jsonb_build_object('id', b.id::text, 'unitIds', coalesce((
+            SELECT jsonb_agg(u.id::text ORDER BY u.id)
+            FROM public.labels_units AS u
+            WHERE u.company_id = b.company_id AND u.box_id = b.id
+          ), '[]'::jsonb)) ORDER BY b.id)
+          FROM public.boxes AS b
+          WHERE b.company_id = c.company_id AND b.carton_id = c.id
+        ), '[]'::jsonb)) ORDER BY c.id)
+        FROM public.cartons AS c
+        WHERE c.company_id = p.company_id AND c.pallet_id = p.id
+      ), '[]'::jsonb) AS cartons
+    FROM public.pallets AS p
+    WHERE p.company_id = p_company_id AND p.id = ANY(p_pallet_ids)
+  ) AS h;
+
+  SELECT coalesce(jsonb_agg(jsonb_build_object('id', requested.pallet_id, 'cartons', requested.cartons) ORDER BY requested.pallet_id), '[]'::jsonb)
+  INTO requested_hierarchy
+  FROM (
+    SELECT pallet_entry.value->>'id' AS pallet_id,
+      coalesce((
+        SELECT jsonb_agg(jsonb_build_object('id', carton_entry.value->>'id', 'boxes', coalesce((
+          SELECT jsonb_agg(jsonb_build_object('id', box_entry.value->>'id', 'unitIds', coalesce((
+            SELECT jsonb_agg(unit_entry.value ORDER BY unit_entry.value)
+            FROM jsonb_array_elements_text(box_entry.value->'unitIds') AS unit_entry(value)
+          ), '[]'::jsonb)) ORDER BY box_entry.value->>'id')
+          FROM jsonb_array_elements(carton_entry.value->'boxes') AS box_entry(value)
+        ), '[]'::jsonb)) ORDER BY carton_entry.value->>'id')
+        FROM jsonb_array_elements(pallet_entry.value->'cartons') AS carton_entry(value)
+      ), '[]'::jsonb) AS cartons
+    FROM jsonb_array_elements(p_content_snapshot->'pallets') AS pallet_entry(value)
+  ) AS requested;
+
+  IF live_hierarchy IS DISTINCT FROM requested_hierarchy THEN
+    RAISE EXCEPTION 'SHIPMENT_HIERARCHY_CHANGED' USING ERRCODE = '40001';
+  END IF;
+
   SELECT count(*) INTO active_assignment_count FROM public.shipment_pallets
   WHERE company_id = p_company_id AND pallet_id = ANY(p_pallet_ids) AND released_at IS NULL;
   IF active_assignment_count > 0 THEN RAISE EXCEPTION 'SHIPMENT_PALLET_ALREADY_ASSIGNED' USING ERRCODE = '23505'; END IF;
@@ -176,7 +386,7 @@ BEGIN
   ON CONFLICT (company_id, shipment_day) DO UPDATE
     SET next_value = public.shipment_number_counters.next_value + 1
   RETURNING next_value INTO sequence_value;
-  generated_number := 'RX-' || to_char(p_shipment_date, 'YYYYMMDD') || '-' || lpad(sequence_value::text, 6, '0');
+  generated_number := 'RX-' || to_char(p_shipment_date, 'YYYYMMDD') || '-' || lpad(sequence_value::text, greatest(6, length(sequence_value::text)), '0');
   snapshot_value := jsonb_set(
     jsonb_set(p_content_snapshot, '{shipment,id}', to_jsonb(generated_id::text), true),
     '{shipment,number}', to_jsonb(generated_number), true

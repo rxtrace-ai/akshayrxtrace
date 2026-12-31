@@ -3,8 +3,70 @@ import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { phase1Context, canUsePlant, canUseLine, hasPermission, getCurrentUserRole, canAccessGenerationBatch } from '@/lib/phase1/auth';
 import { createPrintManifestSelection } from '@/lib/printCenter/selection';
 import { resolveOperationalContext } from '@/lib/phase1/operationalContext';
+import { shipmentDocumentRequestMatches } from '@/lib/traceability/shipment-documents';
 
 export const runtime = 'nodejs';
+
+async function createShipmentDocumentManifest(body: any, request: Request, context: NonNullable<Awaited<ReturnType<typeof phase1Context>>['context']>) {
+  if (!hasPermission(context, 'print.execute')) return NextResponse.json({ error: 'Your role cannot create print jobs.' }, { status: 403 });
+  const shipmentId = String(body?.shipment_id || '');
+  const documentKind = String(body?.document_kind || '');
+  const version = Number(body?.shipment_document_version);
+  const format = String(body?.format || '').toLowerCase();
+  const itemCount = Number(body?.item_count);
+  const requestId = String(body?.request_id || request.headers.get('idempotency-key') || '').trim();
+  const checksum = body?.checksum_sha256 == null ? null : String(body.checksum_sha256);
+  const reprintReason = body?.reprint_reason == null ? null : String(body.reprint_reason).trim().slice(0, 500);
+  const status = ['downloaded', 'reprinted'].includes(String(body?.status)) ? String(body.status) : 'generated';
+  const references: string[] = Array.isArray(body?.label_references) ? body.label_references.map((value: unknown) => String(value)) : [];
+  const identifiers: string[] = Array.isArray(body?.identifier_references) ? body.identifier_references.map((value: unknown) => String(value)) : [];
+  if (!shipmentId || !['shipment_manifest', 'pallet_shipping_labels'].includes(documentKind) || !Number.isInteger(version) || version < 1 || !['pdf','csv','png','jpg','zpl','epl','txt'].includes(format) || !Number.isInteger(itemCount) || itemCount < 1 || itemCount > 100000 || !requestId || requestId.length > 120 || (checksum && !/^[a-f0-9]{64}$/i.test(checksum)) || (status === 'reprinted' && !reprintReason)) return NextResponse.json({ error: 'Shipment, document type, version, format and a reprint reason are required when reprinting.' }, { status: 400 });
+  const admin = getSupabaseAdmin();
+  const { data: shipment, error: shipmentError } = await admin.from('shipments').select('id,plant_id,production_line_id,content_snapshot_version,content_snapshot').eq('company_id', context.companyId).eq('id', shipmentId).maybeSingle();
+  if (shipmentError) return NextResponse.json({ error: 'Unable to verify shipment document access.' }, { status: 500 });
+  if (!shipment || !shipment.content_snapshot) return NextResponse.json({ error: 'Shipment document snapshot is unavailable.' }, { status: 404 });
+  const role = getCurrentUserRole(context);
+  if (!shipment.plant_id || !await canUsePlant(context, shipment.plant_id) || (role === 'line_supervisor' && !shipment.production_line_id) || (shipment.production_line_id && !await canUseLine(context, shipment.plant_id, shipment.production_line_id))) return NextResponse.json({ error: 'You do not have access to this shipment.' }, { status: 403 });
+  if (version !== Number(shipment.content_snapshot_version || 1)) return NextResponse.json({ error: 'Shipment document version is no longer current.' }, { status: 409 });
+  const snapshot = shipment.content_snapshot as any;
+  const allowedPallets = new Map((snapshot.pallets || []).map((pallet: any) => [String(pallet.id), String(pallet.sscc)]));
+  if (documentKind === 'pallet_shipping_labels' && (!references.length || references.some((id) => !allowedPallets.has(id)) || identifiers.length !== references.length || references.some((id, index) => allowedPallets.get(id) !== identifiers[index]))) return NextResponse.json({ error: 'Label references must match original pallet IDs and SSCCs in this shipment snapshot.' }, { status: 400 });
+  if (documentKind === 'shipment_manifest' && (references.length || identifiers.length)) return NextResponse.json({ error: 'Shipment manifest rows do not accept label identifier references.' }, { status: 400 });
+  const printerProfileId = body?.printer_profile_id ? String(body.printer_profile_id) : null;
+  let printer: any = null;
+  if (printerProfileId) {
+    const { data, error } = await admin.from('print_printer_profiles').select('id,printer_name,model,plant_id,production_line_id,is_active').eq('company_id', context.companyId).eq('id', printerProfileId).maybeSingle();
+    if (error) return NextResponse.json({ error: 'Unable to verify printer profile.' }, { status: 500 });
+    if (!data?.is_active || (data.plant_id && data.plant_id !== shipment.plant_id) || (data.production_line_id && data.production_line_id !== shipment.production_line_id)) return NextResponse.json({ error: 'Printer profile is unavailable for this shipment.' }, { status: 404 });
+    printer = data;
+  }
+  const { data: existing, error: existingError } = await admin.from('print_manifests').select('*').eq('company_id', context.companyId).eq('request_id', requestId).maybeSingle();
+  if (existingError) return NextResponse.json({ error: 'Unable to check shipment print request history.' }, { status: 500 });
+  if (existing) {
+    const matches = shipmentDocumentRequestMatches(existing, { shipmentId, documentKind, version, format, itemCount, checksum, reprintReason, labelReferences: references, identifierReferences: identifiers });
+    if (!matches) return NextResponse.json({ error: 'Request ID was reused with different shipment document details.' }, { status: 409 });
+    return NextResponse.json({ item: existing, duplicate: true });
+  }
+  const { data, error } = await admin.from('print_manifests').insert({
+    company_id: context.companyId, plant_id: shipment.plant_id, production_line_id: shipment.production_line_id,
+    shipment_id: shipmentId, document_kind: documentKind, shipment_document_version: version,
+    request_id: requestId, template_key: `${documentKind}-v${version}`, format, item_count: itemCount,
+    checksum_sha256: checksum, status, exported_at: new Date().toISOString(), requested_by: context.userId,
+    printer_profile_id: printerProfileId, printer_name: printer?.printer_name || (body?.printer_name ? String(body.printer_name).slice(0, 120) : null),
+    printer_model: printer?.model || (body?.printer_model ? String(body.printer_model).slice(0, 120) : null),
+    label_references: references, identifier_references: identifiers, reprint_reason: reprintReason,
+    device_label: body?.device_label ? String(body.device_label).slice(0, 120) : null,
+  }).select('*').single();
+  if (error) {
+    if (error.code === '23505') {
+      const { data: replay } = await admin.from('print_manifests').select('*').eq('company_id', context.companyId).eq('request_id', requestId).maybeSingle();
+      if (replay && replay.shipment_id === shipmentId && replay.document_kind === documentKind && Number(replay.shipment_document_version) === version && replay.format === format && replay.item_count === itemCount && replay.checksum_sha256 === checksum) return NextResponse.json({ item: replay, duplicate: true });
+      return NextResponse.json({ error: 'Request ID was concurrently used for another print operation.' }, { status: 409 });
+    }
+    return NextResponse.json({ error: 'Unable to create shipment print manifest.' }, { status: 500 });
+  }
+  return NextResponse.json({ item: data }, { status: 201 });
+}
 
 export async function GET(req: Request) {
   const { context, response } = await phase1Context(false, req);
@@ -14,11 +76,13 @@ export async function GET(req: Request) {
   const params = new URL(req.url).searchParams;
   const selectedPlantId = params.get('plant_id');
   const selectedLineId = params.get('production_line_id');
+  const selectedShipmentId = params.get('shipment_id');
   if (selectedPlantId && !await canUsePlant(context, selectedPlantId)) return NextResponse.json({ error: 'You do not have access to this plant.' }, { status: 403 });
   if (selectedLineId && (!selectedPlantId || !await canUseLine(context, selectedPlantId, selectedLineId))) return NextResponse.json({ error: 'You do not have access to this production line.' }, { status: 403 });
   let query = admin.from('print_manifests').select('*').eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(100);
   if (selectedPlantId) query = query.eq('plant_id', selectedPlantId);
   if (selectedLineId) query = query.eq('production_line_id', selectedLineId);
+  if (selectedShipmentId) query = query.eq('shipment_id', selectedShipmentId);
   const { data, error } = await query;
   if (error) return NextResponse.json({ error: 'Unable to load print manifests' }, { status: 500 });
   const visible: any[] = [];
@@ -38,6 +102,7 @@ export async function POST(req: Request) {
   if (!hasPermission(context, 'print.execute')) return NextResponse.json({ error: 'Your role cannot create print jobs.' }, { status: 403 });
   let body: any;
   try { body = await req.json(); } catch { return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }); }
+  if (body?.shipment_id) return createShipmentDocumentManifest(body, req, context);
   const format = String(body?.format || '').toLowerCase();
   const itemCount = Number(body?.item_count);
   const requestId = String(body?.request_id || '').trim();
