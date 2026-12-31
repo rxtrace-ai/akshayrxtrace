@@ -174,8 +174,14 @@ export async function POST(req: Request) {
   const { data: skus, error: skuError } = skuIds.length ? await admin.from('skus').select('id,sku_code,sku_name').eq('company_id', context.companyId).in('id', skuIds) : { data: [], error: null };
   if (skuError) return NextResponse.json({ success: false, requestId, errors: ['Unable to load SKU names for the shipment snapshot'] }, { status: 500 });
   const skuById = new Map((skus || []).map((sku: any) => [String(sku.id), sku]));
+  const unitSkuMasterIds = [...new Set((units || []).map((unit: any) => unit.unit_sku_master_id).filter(Boolean).map(String))];
+  const { data: unitSkuMasters, error: unitSkuMasterError } = unitSkuMasterIds.length
+    ? await admin.from('unit_sku_master').select('id,sku_code').eq('company_id', context.companyId).in('id', unitSkuMasterIds)
+    : { data: [], error: null };
+  if (unitSkuMasterError) return NextResponse.json({ success: false, requestId, errors: ['Unable to load SKU Master details for the shipment snapshot'] }, { status: 500 });
+  const unitSkuMasterById = new Map((unitSkuMasters || []).map((master: any) => [String(master.id), master]));
   const generationBatchIdsForSnapshot = [...new Set((pallets || []).map((item: any) => item.generation_batch_id).filter(Boolean).map(String))];
-  const { data: batches, error: batchSnapshotError } = generationBatchIdsForSnapshot.length ? await admin.from('code_generation_batches').select('id,sku_code_snapshot,sku_name_snapshot,gtin_snapshot,product_batch_snapshot').eq('company_id', context.companyId).in('id', generationBatchIdsForSnapshot) : { data: [], error: null };
+  const { data: batches, error: batchSnapshotError } = generationBatchIdsForSnapshot.length ? await admin.from('code_generation_batches').select('id,sku_code_snapshot,gtin_snapshot,product_batch_snapshot').eq('company_id', context.companyId).in('id', generationBatchIdsForSnapshot) : { data: [], error: null };
   if (batchSnapshotError) return NextResponse.json({ success: false, requestId, errors: ['Unable to load SKU batch snapshot details'] }, { status: 500 });
   const batchById = new Map((batches || []).map((item: any) => [String(item.id), item]));
   const sortedPallets = [...(pallets || [])].sort((a: any, b: any) => String(a.sscc).localeCompare(String(b.sscc)));
@@ -187,9 +193,11 @@ export async function POST(req: Request) {
         const boxUnits = unitsByBox.get(String(box.id)) || [];
         for (const unit of boxUnits) {
           const product = skuById.get(String(unit.sku_id)) as any;
+          const master = unitSkuMasterById.get(String(unit.unit_sku_master_id)) as any;
           const sourceBatch = batchById.get(String(pallet.generation_batch_id)) as any;
           const key = [unit.sku_id || unit.unit_sku_master_id || '', unit.gtin || '', unit.batch || '', unit.mfd || '', unit.expiry || ''].join('|');
-          const row = palletSkuBatches.get(key) || { skuId: unit.sku_id ? String(unit.sku_id) : null, skuCode: product?.sku_code || sourceBatch?.sku_code_snapshot || null, skuName: product?.sku_name || sourceBatch?.sku_name_snapshot || null, gtin: String(unit.gtin || sourceBatch?.gtin_snapshot || ''), batch: String(unit.batch || sourceBatch?.product_batch_snapshot || ''), mfd: unit.mfd || null, expiry: String(unit.expiry || ''), units: 0 };
+          const skuCode = master?.sku_code || product?.sku_code || sourceBatch?.sku_code_snapshot || null;
+          const row = palletSkuBatches.get(key) || { skuId: unit.sku_id ? String(unit.sku_id) : null, skuCode, skuName: product?.sku_name || skuCode, gtin: String(unit.gtin || sourceBatch?.gtin_snapshot || ''), batch: String(unit.batch || sourceBatch?.product_batch_snapshot || ''), mfd: unit.mfd || null, expiry: String(unit.expiry || ''), units: 0 };
           row.units += 1; palletSkuBatches.set(key, row);
         }
         return { id: String(box.id), sscc: String(box.sscc || ''), unitIds: boxUnits.map((unit: any) => String(unit.id)) };
