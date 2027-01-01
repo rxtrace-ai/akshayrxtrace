@@ -27,6 +27,9 @@ export async function GET(req: Request) {
   const params = new URL(req.url).searchParams;
   const selectedPlantId = params.get('plant_id');
   const selectedLineId = params.get('production_line_id');
+  const shipmentNumber = params.get('shipment_number')?.trim() || '';
+  if (shipmentNumber.length > 120) return NextResponse.json({ success: false, errors: ['Shipment number is too long.'] }, { status: 400 });
+  if (context.handsetId && (!context.handsetPlantId || !context.handsetLineId)) return NextResponse.json({ success: false, errors: ['Assign this handset to a plant and production line before loading shipments.'] }, { status: 403 });
   if (selectedPlantId && !await canUsePlant(context, selectedPlantId)) return NextResponse.json({ success: false, errors: ['You do not have access to this plant.'] }, { status: 403 });
   if (selectedLineId && (!selectedPlantId || !await canUseLine(context, selectedPlantId, selectedLineId))) return NextResponse.json({ success: false, errors: ['You do not have access to this production line.'] }, { status: 403 });
   let query = getSupabaseAdmin().from('shipments')
@@ -34,6 +37,8 @@ export async function GET(req: Request) {
     .eq('company_id', context.companyId).order('created_at', { ascending: false }).limit(200);
   if (selectedPlantId) query = query.eq('plant_id', selectedPlantId);
   if (selectedLineId) query = query.eq('production_line_id', selectedLineId);
+  if (context.handsetId) query = query.eq('plant_id', context.handsetPlantId!).eq('production_line_id', context.handsetLineId!);
+  if (shipmentNumber) query = query.eq('shipment_number', shipmentNumber);
   const { data, error } = await query;
   if (error) return NextResponse.json({ success: false, errors: ['Unable to load shipments'] }, { status: 500 });
   const items: any[] = [];
