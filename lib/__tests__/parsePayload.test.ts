@@ -37,5 +37,20 @@ describe("parsePayload", () => {
     const out = parsePayload("(92)BATCH(93)251231");
     expect(out.mode).toBe("INVALID");
   });
-});
 
+  it("parses Digital Link path and query AIs without losing leading zeros", () => {
+    const out = parsePayload("https://id.gs1.org/01/00012345678905/21/SERIAL-1?10=LOT-01&17=261231");
+    expect(out.mode).toBe("GS1");
+    if (out.mode !== "GS1") return;
+    expect(out.parsed.gtin).toBe("00012345678905");
+    expect(out.parsed.batchNo).toBe("LOT-01");
+    expect(out.parsed.serialNo).toBe("SERIAL-1");
+  });
+
+  it("parses Digital Link SSCC while preserving all 18 digits", () => {
+    const out = parsePayload("https://id.gs1.org/00/000345312000000001");
+    expect(out.mode).toBe("GS1");
+    if (out.mode !== "GS1") return;
+    expect(out.parsed.sscc).toBe("000345312000000001");
+  });
+});

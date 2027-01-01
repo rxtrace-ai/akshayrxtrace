@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { canUseLine, canUsePlant, getCurrentUserRole, hasPermission, phase1Context } from '@/lib/phase1/auth';
+import { canUseLine, canUsePlant, getCurrentUserRole, hasPermission, phase1ScanContext } from '@/lib/phase1/auth';
 import type { ShipmentContentSnapshot, ShipmentSkuBatch } from '@/lib/traceability/shipment-documents';
 
 export const runtime = 'nodejs';
@@ -16,14 +16,15 @@ async function loadRows(makeQuery: (from: number, to: number) => any) {
 }
 
 export async function GET(req: Request, { params }: { params: Promise<{ shipmentId: string }> }) {
-  const { context, response } = await phase1Context(false, req);
+  const { context, response } = await phase1ScanContext(req);
   if (!context) return response!;
-  if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'shipment.create')) return NextResponse.json({ success: false, errors: ['Your role cannot view shipment details.'] }, { status: 403 });
+  if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'shipment.create') && !hasPermission(context, 'shipment.receive') && !hasPermission(context, 'shipment.dispatch')) return NextResponse.json({ success: false, errors: ['Your role cannot view shipment details.'] }, { status: 403 });
   const { shipmentId } = await params;
   const admin = getSupabaseAdmin();
   const { data: shipment, error } = await admin.from('shipments').select('*,shipment_pallets(pallet_id,pallets(id,sscc))').eq('company_id', context.companyId).eq('id', shipmentId).maybeSingle();
   if (error || !shipment) return NextResponse.json({ success: false, errors: ['Shipment not found.'] }, { status: 404 });
   const role = getCurrentUserRole(context);
+  if (context.handsetId && (!context.handsetPlantId || !context.handsetLineId || shipment.plant_id !== context.handsetPlantId || shipment.production_line_id !== context.handsetLineId)) return NextResponse.json({ success: false, errors: ['Shipment access denied for this handset assignment.'] }, { status: 403 });
   if (!shipment.plant_id || !await canUsePlant(context, shipment.plant_id) || (role === 'line_supervisor' && !shipment.production_line_id) || (shipment.production_line_id && !await canUseLine(context, shipment.plant_id, shipment.production_line_id))) return NextResponse.json({ success: false, errors: ['Shipment access denied.'] }, { status: 403 });
   if (shipment.content_snapshot) return NextResponse.json({ success: true, data: { shipment, snapshot: shipment.content_snapshot }, errors: [] });
 

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, canUsePlant, canUseLine, hasPermission, getCurrentUserRole, canAccessGenerationBatch } from '@/lib/phase1/auth';
+import { phase1Context, phase1ScanContext, canUsePlant, canUseLine, hasPermission, getCurrentUserRole, canAccessGenerationBatch } from '@/lib/phase1/auth';
 import { isEveryPalletHierarchyComplete, isShipmentHierarchyComplete } from '@/lib/traceability/shipment';
 import { invalidPalletProductIds, shipmentLotIdentityKey, shipmentProductIdentityKey, validateShipmentHierarchy, type ShipmentContentSnapshot, type ShipmentSkuBatch } from '@/lib/traceability/shipment-documents';
 import { resolveOperationalContext } from '@/lib/phase1/operationalContext';
@@ -21,9 +21,9 @@ async function loadAllRows(makeQuery: (from: number, to: number) => any) {
 }
 
 export async function GET(req: Request) {
-  const { context, response } = await phase1Context(false, req);
+  const { context, response } = await phase1ScanContext(req);
   if (!context) return response!;
-  if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'shipment.create')) return NextResponse.json({ success: false, errors: ['Your role cannot view shipment records.'] }, { status: 403 });
+  if (!hasPermission(context, 'audit.view') && !hasPermission(context, 'shipment.create') && !hasPermission(context, 'shipment.receive') && !hasPermission(context, 'shipment.dispatch')) return NextResponse.json({ success: false, errors: ['Your role cannot view shipment records.'] }, { status: 403 });
   const params = new URL(req.url).searchParams;
   const selectedPlantId = params.get('plant_id');
   const selectedLineId = params.get('production_line_id');

@@ -4,6 +4,36 @@ import { phase1ScanContext, canUsePlant, canUseLine, canAccessTraceCode, hasPerm
 
 export const runtime = 'nodejs';
 
+async function resolvePalletId(admin: ReturnType<typeof getSupabaseAdmin>, level: string, row: any): Promise<string | null> {
+  if (level === 'pallet') return row?.id ? String(row.id) : null;
+  if (row?.pallet_id) return String(row.pallet_id);
+  let cartonId = row?.carton_id || null;
+  if (level === 'unit' && row?.box_id) {
+    const { data: box, error } = await admin.from('boxes').select('pallet_id,carton_id').eq('id', row.box_id).maybeSingle();
+    if (error) throw error;
+    if (box?.pallet_id) return String(box.pallet_id);
+    cartonId = box?.carton_id || null;
+  }
+  if (cartonId) {
+    const { data: carton, error } = await admin.from('cartons').select('pallet_id').eq('id', cartonId).maybeSingle();
+    if (error) throw error;
+    return carton?.pallet_id ? String(carton.pallet_id) : null;
+  }
+  return null;
+}
+
+async function isInActiveShipment(admin: ReturnType<typeof getSupabaseAdmin>, companyId: string, palletId: string | null) {
+  if (!palletId) return false;
+  const { data: links, error } = await admin.from('shipment_pallets').select('shipment_id').eq('company_id', companyId).eq('pallet_id', palletId).is('released_at', null);
+  if (error) throw error;
+  for (const link of links || []) {
+    const { data: shipment, error: shipmentError } = await admin.from('shipments').select('status').eq('company_id', companyId).eq('id', link.shipment_id).maybeSingle();
+    if (shipmentError) throw shipmentError;
+    if (shipment && ['draft', 'dispatched'].includes(String(shipment.status))) return true;
+  }
+  return false;
+}
+
 export async function POST(req: Request, route: { params: Promise<{ sessionId: string }> }) {
   const { context, response } = await phase1ScanContext(req);
   if (!context) return response!;
@@ -29,9 +59,21 @@ export async function POST(req: Request, route: { params: Promise<{ sessionId: s
   const expectedLevel = session.parent_level === 'box' ? 'unit' : session.parent_level === 'carton' ? 'box' : 'carton';
   const table = expectedLevel === 'unit' ? 'labels_units' : expectedLevel === 'box' ? 'boxes' : 'cartons';
   const codeColumn = expectedLevel === 'unit' ? 'serial' : 'sscc';
-  const childFields = expectedLevel === 'unit' ? 'id,batch,gtin,expiry,sku_id,unit_sku_master_id,box_id,generation_batch_id' : expectedLevel === 'box' ? 'id,sku_id,unit_sku_master_id,carton_id,generation_batch_id' : 'id,sku_id,unit_sku_master_id,pallet_id,generation_batch_id';
+  const childFields = expectedLevel === 'unit' ? 'id,batch,gtin,expiry,sku_id,unit_sku_master_id,box_id,generation_batch_id' : expectedLevel === 'box' ? 'id,sku_id,unit_sku_master_id,carton_id,pallet_id,generation_batch_id' : 'id,sku_id,unit_sku_master_id,pallet_id,generation_batch_id';
   const { data: child, error: childError } = await admin.from(table).select(childFields).eq('company_id', context.companyId).eq(codeColumn, code).maybeSingle();
   const childData = child as any;
+  try {
+    const parentTable = session.parent_level === 'box' ? 'boxes' : session.parent_level === 'carton' ? 'cartons' : 'pallets';
+    const { data: parentContainer, error: parentLookupError } = await admin.from(parentTable).select('id,pallet_id,carton_id').eq('company_id', context.companyId).eq('sscc', session.parent_code).maybeSingle();
+    if (parentLookupError) return NextResponse.json({ error: 'Unable to validate parent shipment protection.' }, { status: 500 });
+    const parentPalletId = await resolvePalletId(admin, session.parent_level, parentContainer);
+    const childPalletId = childData ? await resolvePalletId(admin, expectedLevel, childData) : null;
+    if (await isInActiveShipment(admin, context.companyId, parentPalletId) || await isInActiveShipment(admin, context.companyId, childPalletId)) {
+      return NextResponse.json({ error: 'This container is attached to an active shipment and cannot be changed by aggregation.' }, { status: 409 });
+    }
+  } catch {
+    return NextResponse.json({ error: 'Unable to validate active shipment protection.' }, { status: 500 });
+  }
   let scanStatus = 'accepted';
   let detail: string | null = null;
   if (body?.packaging_level && body.packaging_level !== expectedLevel) { scanStatus = 'wrong_level'; detail = 'Scanned packaging level does not match the session'; }
@@ -74,6 +116,11 @@ export async function POST(req: Request, route: { params: Promise<{ sessionId: s
   if (scanStatus === 'accepted') {
     const { data: prior } = await admin.from('aggregation_scan_events').select('id').eq('company_id', context.companyId).eq('session_id', sessionId).eq('code', code).eq('scan_status', 'accepted').maybeSingle();
     if (prior) { scanStatus = 'duplicate'; detail = 'Code has already been scanned in this session'; }
+  }
+  if (scanStatus === 'accepted' && session.expected_child_count != null) {
+    const { count, error: countError } = await admin.from('aggregation_scan_events').select('id', { count: 'exact', head: true }).eq('company_id', context.companyId).eq('session_id', sessionId).eq('scan_status', 'accepted');
+    if (countError) return NextResponse.json({ error: 'Unable to validate parent container capacity.' }, { status: 500 });
+    if (Number(count || 0) >= Number(session.expected_child_count)) { scanStatus = 'invalid'; detail = 'Parent container capacity is full; correct or complete the session before adding another child.'; }
   }
   const scannedLevel = ['unit', 'box', 'carton', 'pallet'].includes(String(body?.packaging_level)) ? String(body.packaging_level) : expectedLevel;
   const { data, error } = await admin.from('aggregation_scan_events').insert({

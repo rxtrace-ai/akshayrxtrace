@@ -27,6 +27,21 @@ function normalizeRaw(input: string): string {
     .replace(/\s+/g, "");
 }
 
+function digitalLinkToAiString(input: string): string | null {
+  try {
+    const url = new URL(input.trim());
+    if (!/^https?:$/.test(url.protocol)) return null;
+    const parts = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
+    const fields = new Map<string, string>();
+    for (let index = 0; index + 1 < parts.length; index += 2) {
+      if (/^\d{2,4}$/.test(parts[index])) fields.set(parts[index], parts[index + 1]);
+    }
+    url.searchParams.forEach((value, key) => { if (/^\d{2,4}$/.test(key)) fields.set(key, value); });
+    if (!fields.has('01') && !fields.has('00')) return null;
+    return [...fields].map(([ai, value]) => `(${ai})${value}`).join('');
+  } catch { return null; }
+}
+
 function hasAnyAi(input: string, ais: string[]): boolean {
   return ais.some((ai) => {
     if (input.includes(`(${ai})`)) return true;
@@ -114,6 +129,11 @@ function parsePIC(input: string): PicData {
  */
 export function parsePayload(rawInput: string): ParsedPayload {
   const raw = String(rawInput || "");
+  const digitalLink = /^https?:\/\//i.test(raw.trim()) ? digitalLinkToAiString(raw) : null;
+  if (digitalLink) {
+    try { return { mode: 'GS1', parsed: parseGS1(digitalLink) }; }
+    catch (e: any) { return { mode: 'INVALID', error: e?.message || 'Digital Link parse error', raw }; }
+  }
   const clean = normalizeRaw(raw);
   if (!clean) return { mode: "INVALID", error: "No payload provided", raw };
 

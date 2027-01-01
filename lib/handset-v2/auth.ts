@@ -70,7 +70,7 @@ export async function verifyDeviceAuthToken(authHeader: string | null): Promise<
   const supabase = getSupabaseAdmin();
   const { data: handset, error } = await supabase
     .from("handsets")
-    .select("id, company_id, device_id, status, high_scan_enabled, disabled_at, plant_id, production_line_id")
+    .select("id, company_id, device_id, status, high_scan_enabled, disabled_at, plant_id, production_line_id, shipment_dispatch_enabled")
     .eq("id", handsetId)
     .eq("company_id", companyId)
     .maybeSingle();

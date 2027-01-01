@@ -4,6 +4,7 @@ import { phase1ScanContext, canUseLine, canAccessTraceCode, type Phase1Context }
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { POST as recordAggregationScan } from '@/app/api/aggregation/sessions/[sessionId]/scans/route';
 import { POST as completeAggregationSession } from '@/app/api/aggregation/sessions/[sessionId]/complete/route';
+import { POST as transitionAggregationSession } from '@/app/api/aggregation/sessions/[sessionId]/state/route';
 import { POST as transitionShipment } from '@/app/api/shipments/[shipmentId]/[transition]/route';
 
 export const runtime = 'nodejs';
@@ -12,7 +13,7 @@ type SyncEvent = {
   event_id: string;
   device_id?: string | null;
   local_session_id?: string | null;
-  type: 'aggregation_session_start' | 'aggregation_scan' | 'aggregation_session_complete' | 'shipment_transition';
+  type: 'aggregation_session_start' | 'aggregation_scan' | 'aggregation_session_state' | 'aggregation_session_complete' | 'shipment_transition';
   entity_id?: string | null;
   plant_id?: string | null;
   occurred_at: string;
@@ -108,11 +109,22 @@ async function processEvent(req: Request, event: SyncEvent, context: Phase1Conte
     return nested.ok ? { status: 'synced' as const, serverSessionId: session.id, response: payload } : { status: nested.status === 404 || nested.status === 409 ? 'conflict' as const : 'failed' as const, serverSessionId: session.id, response: payload };
   }
 
+  if (event.type === 'aggregation_session_state') {
+    if (!localSessionId) return { status: 'conflict' as const, response: { error: 'Offline session ID is required.' } };
+    const action = String(event.payload.action || '');
+    if (!['pause', 'resume'].includes(action)) return { status: 'conflict' as const, response: { error: 'Invalid aggregation session state action.' } };
+    const { data: session, error } = await admin.from('aggregation_sessions').select('id').eq('company_id', companyId).eq('offline_session_id', localSessionId).eq('created_by', actorId).maybeSingle();
+    if (error || !session) return { status: 'conflict' as const, response: { error: 'Server aggregation session is missing. Sync its session-start event first.' } };
+    const nested = await transitionAggregationSession(makeSubrequest(req, new URL(`/api/aggregation/sessions/${session.id}/state`, req.url).toString(), { action, request_id: event.event_id }), { params: Promise.resolve({ sessionId: session.id }) });
+    const payload = await responseJson(nested);
+    return nested.ok ? { status: 'synced' as const, serverSessionId: session.id, response: payload } : { status: nested.status === 404 || nested.status === 409 ? 'conflict' as const : 'failed' as const, serverSessionId: session.id, response: payload };
+  }
+
   if (event.type === 'shipment_transition') {
     const shipmentId = String(event.payload.shipment_id || event.entity_id || '').trim();
     const transition = String(event.payload.transition || '');
     if (!shipmentId || !['dispatch', 'receive'].includes(transition)) return { status: 'conflict' as const, response: { error: 'Invalid shipment transition.' } };
-    const nested = await transitionShipment(makeSubrequest(req, new URL(`/api/shipments/${shipmentId}/${transition}`, req.url).toString(), { request_id: event.event_id }), {
+    const nested = await transitionShipment(makeSubrequest(req, new URL(`/api/shipments/${shipmentId}/${transition}`, req.url).toString(), { request_id: event.event_id, scanned_pallet_ssccs: event.payload.scanned_pallet_ssccs }), {
       params: Promise.resolve({ shipmentId, transition }),
     });
     const payload = await responseJson(nested);
@@ -139,7 +151,7 @@ export async function POST(req: Request) {
   let body: { events?: SyncEvent[] };
   try { body = await req.json(); } catch { return NextResponse.json({ success: false, error: 'Invalid JSON body.' }, { status: 400 }); }
   const events = Array.isArray(body.events) ? body.events : [];
-  if (!events.length || events.length > 50 || events.some((event) => !event || typeof event.event_id !== 'string' || !event.event_id.trim() || event.event_id.length > 160 || !event.payload || typeof event.payload !== 'object' || Array.isArray(event.payload) || !['aggregation_session_start', 'aggregation_scan', 'aggregation_session_complete', 'shipment_transition'].includes(event.type) || !Number.isFinite(Date.parse(event.occurred_at)))) {
+  if (!events.length || events.length > 50 || events.some((event) => !event || typeof event.event_id !== 'string' || !event.event_id.trim() || event.event_id.length > 160 || !event.payload || typeof event.payload !== 'object' || Array.isArray(event.payload) || !['aggregation_session_start', 'aggregation_scan', 'aggregation_session_state', 'aggregation_session_complete', 'shipment_transition'].includes(event.type) || !Number.isFinite(Date.parse(event.occurred_at)))) {
     return NextResponse.json({ success: false, error: 'Provide 1–50 valid offline events.' }, { status: 400 });
   }
   const admin = getSupabaseAdmin();

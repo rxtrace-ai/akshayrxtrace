@@ -1,0 +1,6 @@
+[
+  { "id": "machine-gs1-unit", "raw": "0100012345678905\u001d10LOT-01\u001d21SERIAL-1", "mode": "GS1", "gtin": "00012345678905", "batch": "LOT-01", "serial": "SERIAL-1" },
+  { "id": "pic-unit", "raw": "(91)SKU-1(92)LOT-1(93)261231(95)SERIAL-2", "mode": "PIC", "serial": "SERIAL-2" },
+  { "id": "digital-link-unit", "raw": "https://id.gs1.org/01/00012345678905/21/SERIAL-3?10=LOT-03&17=261231", "mode": "GS1", "gtin": "00012345678905", "batch": "LOT-03", "serial": "SERIAL-3" },
+  { "id": "leading-zero-sscc", "raw": "(00)000345312000000001", "mode": "GS1", "sscc": "000345312000000001" }
+]

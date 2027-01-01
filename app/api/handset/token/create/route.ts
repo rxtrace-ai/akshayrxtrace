@@ -50,13 +50,16 @@ export async function POST(req: Request) {
   try {
     const body = (await req.json().catch(() => ({}))) as {
       expiry_hours?: number;
+      expiry_minutes?: number;
       max_activations?: number;
       intended_user?: string | null;
     };
 
     const maxExpiryHours = getMaxTokenExpiryHours();
-    const requestedExpiry = Number(body.expiry_hours || maxExpiryHours);
-    const expiryHours = Math.max(1, Math.min(maxExpiryHours, Math.floor(requestedExpiry)));
+    const requestedMinutes = Number(body.expiry_minutes);
+    const expiryMinutes = Number.isFinite(requestedMinutes) && requestedMinutes > 0
+      ? Math.max(5, Math.min(maxExpiryHours * 60, Math.floor(requestedMinutes)))
+      : Math.max(60, Math.min(maxExpiryHours * 60, Math.floor(Number(body.expiry_hours || maxExpiryHours) * 60)));
 
     const defaultMaxActivations = getDefaultMaxActivations();
     const requestedActivations = Number(body.max_activations || defaultMaxActivations);
@@ -73,7 +76,7 @@ export async function POST(req: Request) {
         created_by: ctx.userId,
         intended_user: body.intended_user ? String(body.intended_user).slice(0, 255) : null,
         max_activations: maxActivations,
-        expires_at: new Date(Date.now() + expiryHours * 60 * 60 * 1000).toISOString(),
+        expires_at: new Date(Date.now() + expiryMinutes * 60 * 1000).toISOString(),
       })
       .select("id, company_id, created_at, expires_at, max_activations, activation_count, revoked_at")
       .single();

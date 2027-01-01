@@ -70,6 +70,9 @@ export function parseGS1(data: string): GS1Data {
   
   // Check if data has parentheses (display format) or not (barcode format)
   const hasParentheses =
+    cleanData.includes('(00)') ||
+    cleanData.includes('(11)') ||
+    cleanData.includes('(21)') ||
     cleanData.includes('(01)') ||
     cleanData.includes('(10)') ||
     cleanData.includes('(17)') ||
@@ -176,6 +179,10 @@ function parseGS1WithoutParentheses(data: string): GS1Data {
   const GS = String.fromCharCode(29); // Group Separator
 
   while (position < data.length) {
+    if (data[position] === GS) {
+      position += 1;
+      continue;
+    }
     // Read AI (2 digits)
     const ai = data.substring(position, position + 2);
     position += 2;

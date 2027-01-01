@@ -21,6 +21,7 @@ export type Phase1Context = {
   handsetId?: string;
   handsetPlantId?: string | null;
   handsetLineId?: string | null;
+  handsetShipmentDispatchEnabled?: boolean;
 };
 
 const ROLE_ALIASES: Record<string, EnterpriseRole> = {
@@ -102,7 +103,7 @@ export async function phase1Context(ownerOnly = false, req?: Request): Promise<{
 
 export async function phase1ScanContext(req: Request): Promise<{ context?: Phase1Context; response?: NextResponse }> {
   const device = await verifyDeviceAuthToken(req.headers.get('authorization'));
-  if (device.ok) return { context: { userId: device.handsetId, companyId: device.companyId, isOwner: false, seatRole: 'operator', handsetId: device.handsetId, handsetPlantId: device.handset.plant_id ?? null, handsetLineId: device.handset.production_line_id ?? null } };
+  if (device.ok) return { context: { userId: device.handsetId, companyId: device.companyId, isOwner: false, seatRole: 'operator', handsetId: device.handsetId, handsetPlantId: device.handset.plant_id ?? null, handsetLineId: device.handset.production_line_id ?? null, handsetShipmentDispatchEnabled: Boolean(device.handset.shipment_dispatch_enabled) } };
   return phase1Context(false, req);
 }
 
@@ -271,5 +272,6 @@ export async function canUseLine(context: Phase1Context, plantId: string | null,
 export const canAccessLine = canUseLine;
 
 export function hasPermission(context: Phase1Context, permission: EnterprisePermission): boolean {
+  if (context.handsetId && permission === 'shipment.dispatch') return context.handsetShipmentDispatchEnabled === true;
   return hasEnterprisePermission(context.seatRole, permission, context.isOwner);
 }

@@ -17,7 +17,7 @@ export async function GET() {
     ctx.supabase
       .from("handsets")
       .select(
-        "id, company_id, status, high_scan_enabled, device_id, platform, app_version, device_name, activated_by, activated_at, disabled_by, disabled_at, plant_id, production_line_id"
+        "id, company_id, status, high_scan_enabled, device_id, platform, app_version, device_name, activated_by, activated_at, disabled_by, disabled_at, plant_id, production_line_id, shipment_dispatch_enabled"
       )
       .eq("company_id", ctx.companyId)
       .order("activated_at", { ascending: false }),

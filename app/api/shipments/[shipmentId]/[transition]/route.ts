@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { phase1Context, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
+import { phase1ScanContext, canUsePlant, canUseLine, hasPermission } from '@/lib/phase1/auth';
 import { receivingEvent, shippingEvent } from '@/lib/traceability/shipment';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: Request, { params }: { params: Promise<{ shipmentId: string; transition: string }> }) {
-  const { context, response } = await phase1Context(false, req);
+  const { context, response } = await phase1ScanContext(req);
   if (!context) return response!;
   const { shipmentId, transition } = await params;
   if (!['dispatch', 'receive'].includes(transition)) return NextResponse.json({ success: false, errors: ['Unknown shipment transition'] }, { status: 404 });
@@ -23,9 +23,18 @@ export async function POST(req: Request, { params }: { params: Promise<{ shipmen
     .eq('id', shipmentId).eq('company_id', context.companyId).maybeSingle();
   if (error || !shipment) return NextResponse.json({ success: false, requestId, status: 'not_found', errors: ['Shipment not found'] }, { status: 404 });
   if (!await canUsePlant(context, shipment.plant_id)) return NextResponse.json({ success: false, requestId, status: 'forbidden', errors: ['Plant access denied'] }, { status: 403 });
+  if (context.handsetId && (!context.handsetPlantId || !context.handsetLineId || shipment.plant_id !== context.handsetPlantId || shipment.production_line_id !== context.handsetLineId)) return NextResponse.json({ success: false, requestId, status: 'forbidden', errors: ['Shipment is outside this handset production-line assignment.'] }, { status: 403 });
   if (shipment.production_line_id && !await canUseLine(context, shipment.plant_id, shipment.production_line_id)) return NextResponse.json({ success: false, requestId, status: 'forbidden', errors: ['Production line access denied'] }, { status: 403 });
   const palletSsccs = (shipment.shipment_pallets || []).map((link: any) => String(link.pallets?.sscc || '')).filter(Boolean);
   if (!palletSsccs.length) return NextResponse.json({ success: false, requestId, status: 'incomplete', errors: ['Shipment has no linked pallets'] }, { status: 422 });
+  if (context.handsetId) {
+    const scanned = Array.isArray(body?.scanned_pallet_ssccs) ? body.scanned_pallet_ssccs.map((code: unknown) => String(code || '').trim()).filter(Boolean) : [];
+    const expectedSet = new Set(palletSsccs);
+    const scannedSet = new Set(scanned);
+    const missing = palletSsccs.filter((code: string) => !scannedSet.has(code));
+    const unexpected = scanned.filter((code: string) => !expectedSet.has(code));
+    if (scanned.length !== scannedSet.size || missing.length || unexpected.length) return NextResponse.json({ success: false, requestId, status: 'reconciliation_required', data: { expected_count: palletSsccs.length, scanned_count: scannedSet.size, missing, unexpected }, errors: ['Scan and reconcile every manifest pallet SSCC before confirming this shipment transition.'] }, { status: 409 });
+  }
   const eventTime = new Date().toISOString();
   let payload;
   try {

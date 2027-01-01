@@ -5,6 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { QRCodeSVG } from "qrcode.react";
 
 type Handset = {
   id: string;
@@ -17,6 +18,7 @@ type Handset = {
   disabled_at: string | null;
   plant_id?: string | null;
   production_line_id?: string | null;
+  shipment_dispatch_enabled?: boolean;
   is_active: boolean;
 };
 type PlantOption = { id: string; name: string };
@@ -47,8 +49,8 @@ export default function HandsetsPage() {
   const [plainToken, setPlainToken] = useState("");
   const [tokenExpiresAt, setTokenExpiresAt] = useState("");
   const [tokenMaxActivations, setTokenMaxActivations] = useState(0);
-  const [expiryHours, setExpiryHours] = useState("24");
-  const [maxActivations, setMaxActivations] = useState("10");
+  const [expiryMinutes, setExpiryMinutes] = useState("15");
+  const [maxActivations, setMaxActivations] = useState("1");
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   const [handsets, setHandsets] = useState<Handset[]>([]);
   const [logs, setLogs] = useState<LogRow[]>([]);
@@ -120,8 +122,8 @@ export default function HandsetsPage() {
     setTokenMaxActivations(0);
 
     const payload = {
-      expiry_hours: Number(expiryHours || 24),
-      max_activations: Number(maxActivations || 10),
+      expiry_minutes: Number(expiryMinutes || 15),
+      max_activations: Number(maxActivations || 1),
     };
 
     const res = await fetch("/api/handset/token/create", {
@@ -159,7 +161,8 @@ export default function HandsetsPage() {
   async function saveHandsetScope(handsetId: string) {
     const scope = scopes[handsetId] || { plant_id: '', production_line_id: '' };
     if (Boolean(scope.plant_id) !== Boolean(scope.production_line_id)) { setError('Choose both a plant and production line.'); return; }
-    const res = await fetch(`/api/handset/${handsetId}/scope`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(scope) });
+    const handset = handsets.find((item) => item.id === handsetId);
+    const res = await fetch(`/api/handset/${handsetId}/scope`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...scope, shipment_dispatch_enabled: handset?.shipment_dispatch_enabled === true }) });
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) { setError(String(payload.error?.message || payload.error || 'Unable to save handset assignment.')); return; }
     setSuccess('Handset assigned to its production line.');
@@ -219,14 +222,7 @@ export default function HandsetsPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <Input
-                type="number"
-                min={1}
-                max={24}
-                value={expiryHours}
-                onChange={(e) => setExpiryHours(e.target.value)}
-                placeholder="Expiry hours"
-              />
+              <Input type="number" min={5} max={1440} value={expiryMinutes} onChange={(e) => setExpiryMinutes(e.target.value)} placeholder="Expiry minutes" aria-label="Activation QR expiry in minutes" />
               <Input
                 type="number"
                 min={1}
@@ -239,7 +235,7 @@ export default function HandsetsPage() {
             <Button onClick={handleCreateToken}>Generate Token</Button>
             {plainToken ? (
               <div className="space-y-3 rounded-md border bg-gray-50 p-3">
-                <div className="font-mono text-sm tracking-wide">{plainToken}</div>
+                <div className="flex flex-wrap items-center gap-4"><QRCodeSVG value={plainToken} size={192} level="M" marginSize={3} aria-label="One-time handset activation QR code" /><div className="font-mono text-sm tracking-wide">{plainToken}</div></div>
                 <div className="text-xs text-gray-600">
                   Valid until: {tokenExpiresAt ? new Date(tokenExpiresAt).toLocaleString() : "-"} | Max activations:{" "}
                   {tokenMaxActivations > 0 ? tokenMaxActivations : "-"}
@@ -299,7 +295,8 @@ export default function HandsetsPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <select aria-label={`Plant for ${h.device_name || h.id}`} className="rounded border px-2 py-1" value={scopes[h.id]?.plant_id || ''} onChange={(event) => setScopes((old) => ({ ...old, [h.id]: { plant_id: event.target.value, production_line_id: '' } }))}><option value="">Select plant</option>{plants.map((plant) => <option key={plant.id} value={plant.id}>{plant.name}</option>)}</select>
                 <select aria-label={`Production line for ${h.device_name || h.id}`} className="rounded border px-2 py-1" value={scopes[h.id]?.production_line_id || ''} disabled={!scopes[h.id]?.plant_id} onChange={(event) => setScopes((old) => ({ ...old, [h.id]: { ...old[h.id], production_line_id: event.target.value } }))}><option value="">Select line</option>{lines.filter((line) => line.plant_id === scopes[h.id]?.plant_id && line.is_active).map((line) => <option key={line.id} value={line.id}>{line.name}</option>)}</select>
-                <Button size="sm" variant="outline" onClick={() => void saveHandsetScope(h.id)}>Save assignment</Button>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={h.shipment_dispatch_enabled === true} onChange={(event) => setHandsets((old) => old.map((row) => row.id === h.id ? { ...row, shipment_dispatch_enabled: event.target.checked } : row))} />Allow shipment dispatch</label>
+                <Button size="sm" variant="outline" onClick={() => void saveHandsetScope(h.id)}>Save assignment and permissions</Button>
               </div>
               {h.is_active ? <Button variant="outline" onClick={() => handleDisableHandset(h.id)}>Disable</Button> : null}
             </div>
