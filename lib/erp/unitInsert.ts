@@ -13,30 +13,37 @@ export async function insertUnitBatchWithFallback<T extends object>(params: {
   const { admin, batch, results } = params;
   let inserted = 0;
   const acceptedSerials: string[] = [];
+  const acceptedLabels: Array<{ id: string; serial: string; gtin: string; payload: string }> = [];
   const duplicateSerials: string[] = [];
-  const bulk = await admin.from('labels_units').insert(batch).select('id');
+  const bulk = await admin.from('labels_units').insert(batch).select('id,serial,gtin,payload');
   if (!bulk.error) {
-    if (!Array.isArray(bulk.data)) return { inserted, duplicates: 0, acceptedSerials, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
-    if (bulk.data.length !== batch.length) return { inserted: bulk.data.length, duplicates: 0, acceptedSerials, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
-    return { inserted: bulk.data.length, duplicates: 0, acceptedSerials: batch.map((row: any) => String(row.serial || '')).filter(Boolean), duplicateSerials, canRefund: true, fatalError: null as string | null };
+    if (!Array.isArray(bulk.data)) return { inserted, duplicates: 0, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
+    if (bulk.data.length !== batch.length || bulk.data.some((row: any) => !row?.id || !row?.serial || !row?.payload)) return { inserted: bulk.data.length, duplicates: 0, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
+    const key = (gtin: unknown, serial: unknown) => `${String(gtin || '')}\u0000${String(serial || '')}`;
+    const byIdentifier = new Map(bulk.data.map((row: any) => [key(row.gtin, row.serial), { id: String(row.id), serial: String(row.serial), gtin: String(row.gtin), payload: String(row.payload) }]));
+    if (byIdentifier.size !== batch.length || batch.some((row: any) => !byIdentifier.has(key(row.gtin, row.serial)))) return { inserted: bulk.data.length, duplicates: 0, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
+    acceptedLabels.push(...batch.map((row: any) => byIdentifier.get(key(row.gtin, row.serial))!));
+    acceptedSerials.push(...acceptedLabels.map((label) => label.serial));
+    return { inserted: bulk.data.length, duplicates: 0, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: true, fatalError: null as string | null };
   }
   if (bulk.error.code !== '23505') {
-    return { inserted, duplicates: 0, acceptedSerials, duplicateSerials, canRefund: confirmedRejection(bulk.error.code), fatalError: bulk.error.message || 'Failed to import units' };
+    return { inserted, duplicates: 0, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: confirmedRejection(bulk.error.code), fatalError: bulk.error.message || 'Failed to import units' };
   }
   let duplicates = 0;
   for (const row of batch) {
-    const result = await admin.from('labels_units').insert(row).select('id');
+    const result = await admin.from('labels_units').insert(row).select('id,serial,gtin,payload');
     if (!result.error) {
-      if (!Array.isArray(result.data)) return { inserted, duplicates, acceptedSerials, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
-      if (result.data.length !== 1) return { inserted, duplicates, acceptedSerials, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
+      if (!Array.isArray(result.data)) return { inserted, duplicates, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
+      if (result.data.length !== 1 || !result.data[0]?.id || !result.data[0]?.serial || !result.data[0]?.gtin || !result.data[0]?.payload || String(result.data[0].serial) !== String((row as any).serial) || String(result.data[0].gtin) !== String((row as any).gtin)) return { inserted, duplicates, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: false, fatalError: 'INSERT_OUTCOME_UNKNOWN' };
       inserted += result.data.length;
-      if ((row as any).serial) acceptedSerials.push(String((row as any).serial));
+      acceptedSerials.push(String(result.data[0].serial));
+      acceptedLabels.push({ id: String(result.data[0].id), serial: String(result.data[0].serial), gtin: String(result.data[0].gtin), payload: String(result.data[0].payload) });
     } else if (result.error.code === '23505') {
       duplicates++; results.duplicates++; results.skipped++;
       if ((row as any).serial) duplicateSerials.push(String((row as any).serial));
     } else {
-      return { inserted, duplicates, acceptedSerials, duplicateSerials, canRefund: confirmedRejection(result.error.code), fatalError: result.error.message || 'Failed to import unit row' };
+      return { inserted, duplicates, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: confirmedRejection(result.error.code), fatalError: result.error.message || 'Failed to import unit row' };
     }
   }
-  return { inserted, duplicates, acceptedSerials, duplicateSerials, canRefund: true, fatalError: null as string | null };
+  return { inserted, duplicates, acceptedSerials, acceptedLabels, duplicateSerials, canRefund: true, fatalError: null as string | null };
 }

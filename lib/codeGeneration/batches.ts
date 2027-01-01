@@ -4,6 +4,7 @@ import { getSupabaseAdmin } from "@/lib/supabase/admin";
 type BatchFamily = "UNIT" | "SSCC";
 type BatchSource = "MANUAL" | "CSV" | "ERP" | "API";
 type BatchStatus = "PENDING" | "SUCCESS" | "PARTIAL_FAILED" | "FAILED";
+type BatchKind = "generated" | "imported";
 type BatchSymbolType = "QR" | "DATAMATRIX" | null;
 type BatchCodeMode = "GS1" | "PIC" | null;
 
@@ -13,6 +14,8 @@ export type CreateCodeGenerationBatchParams = {
   productionLineId?: string | null;
   generationFamily: BatchFamily;
   source?: BatchSource;
+  batchKind?: BatchKind;
+  importSessionId?: string | null;
   unitSkuMasterId?: string | null;
   skuId?: string | null;
   skuCodeSnapshot: string;
@@ -76,6 +79,8 @@ export async function createCodeGenerationBatch(params: CreateCodeGenerationBatc
     batch_no: createGenerationBatchNo(params.generationFamily),
     generation_family: params.generationFamily,
     source: params.source || "MANUAL",
+    batch_kind: params.batchKind || "generated",
+    import_session_id: params.importSessionId ?? null,
     status: "PENDING" as BatchStatus,
     unit_sku_master_id: params.unitSkuMasterId ?? null,
     sku_id: params.skuId ?? null,

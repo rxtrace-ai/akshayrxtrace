@@ -12,12 +12,15 @@ const state = vi.hoisted(() => ({
   completions: [] as any[],
   consumption: [] as any[],
   refunds: [] as any[],
+  generationBatches: [] as any[],
+  generationBatchUpdates: [] as any[],
 }));
 
 vi.mock('@/lib/phase1/auth', () => ({
   phase1Context: async () => ({ context: { userId: 'user-1', companyId: 'company-1', isOwner: true, seatRole: null } }),
   hasPermission: () => true,
   permissionError: () => Response.json({ error: 'Forbidden' }, { status: 403 }),
+  canUseLine: async () => true,
 }));
 
 vi.mock('@/lib/supabase/admin', () => ({
@@ -60,9 +63,20 @@ vi.mock('@/lib/supabase/admin', () => ({
               if (state.uniqueConflictSerial && rows.some((row) => row.serial === state.uniqueConflictSerial)) return { data: null, error: { code: '23505', message: 'duplicate serial' } };
               if (rows.some((row) => row.mrp == null)) return { data: null, error: { code: '23502', message: 'mrp may not be null' } };
               state.insertedRows.push(...rows);
-              return { data: rows.map((_, index) => ({ id: `inserted-${state.insertedRows.length}-${index}` })), error: null };
+              return { data: rows.map((row, index) => ({ id: `inserted-${state.insertedRows.length}-${index}`, serial: row.serial, gtin: row.gtin, payload: row.payload })), error: null };
             },
           }),
+        };
+        return query;
+      }
+      if (table === 'code_generation_batches') {
+        let selectedId = '';
+        const query: any = {
+          select: () => query,
+          eq: (field: string, value: string) => { if (field === 'id') selectedId = value; return query; },
+          maybeSingle: async () => ({ data: state.generationBatches.find((row) => row.id === selectedId) || null, error: null }),
+          insert: (value: any) => ({ select: () => ({ single: async () => { const id = `generation-${state.generationBatches.length + 1}`; state.generationBatches.push({ ...value, id, status: value.status, meta: value.meta }); return { data: { id, batch_no: `ERP-${state.generationBatches.length}` }, error: null }; } }) }),
+          update: (value: any) => ({ eq: async (_field: string, id: string) => { state.generationBatchUpdates.push(value); const row = state.generationBatches.find((item) => item.id === id); if (row) Object.assign(row, value); return { error: null }; } }),
         };
         return query;
       }
@@ -73,7 +87,7 @@ vi.mock('@/lib/supabase/admin', () => ({
 
 vi.mock('@/lib/unitSkuMasterLink', () => ({
   resolveLegacySkuIdForCode: async () => null,
-  resolveExactUnitSkuMasterId: async () => null,
+  resolveExactUnitSkuMasterId: async () => 'master-1',
 }));
 
 vi.mock('@/lib/erp/importSessions', () => ({
@@ -110,7 +124,7 @@ function serialRows(count = 5, extra: Record<string, unknown> = {}, includeMaste
 async function post(rows: any[], key = 'request-1') {
   const { POST } = await import('./route');
   return (await POST(new Request('http://localhost/api/erp/ingest/unit', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify({ rows }),
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify({ rows, plant_id: 'plant-1', production_line_id: 'line-1' }),
   })))!;
 }
 
@@ -125,6 +139,8 @@ describe('POST /api/erp/ingest/unit', () => {
     state.completions = [];
     state.consumption = [];
     state.refunds = [];
+    state.generationBatches = [];
+    state.generationBatchUpdates = [];
   });
 
   it('imports five serials with the selected SKU Master metadata under the actual NOT NULL MRP schema', async () => {
@@ -140,6 +156,11 @@ describe('POST /api/erp/ingest/unit', () => {
     expect(state.insertedRows.map((row) => row.serial)).toEqual(['TT-1', 'TT-2', 'TT-3', 'TT-4', 'TT-5']);
     expect(state.insertedRows.every((row) => row.mrp === '12.50' && row.mfd === '2025-01-02' && row.expiry === '2027-01-02')).toBe(true);
     expect(state.insertedRows.every((row) => row.unit_sku_master_id === 'master-1' && row.gtin === '09506000134352' && row.batch === 'LOT-1')).toBe(true);
+    expect(state.generationBatches).toHaveLength(1);
+    expect(state.generationBatches[0]).toMatchObject({ source: 'ERP', batch_kind: 'imported', import_session_id: 'session-1', unit_sku_master_id: 'master-1', plant_id: 'plant-1', production_line_id: 'line-1', generation_family: 'UNIT' });
+    expect(state.insertedRows.every((row) => row.generation_batch_id === 'generation-1' && row.import_session_id === 'session-1' && row.plant_id === 'plant-1' && row.production_line_id === 'line-1')).toBe(true);
+    expect(body.import_session_id).toBe('session-1');
+    expect(body.row_results.filter((item: any) => item.status === 'accepted').every((item: any) => item.id && item.generation_batch_id === 'generation-1')).toBe(true);
     expect(state.consumption).toHaveLength(1);
     expect(state.consumption[0]).toMatchObject({ quantity: 5 });
   });
@@ -213,7 +234,7 @@ describe('POST /api/erp/ingest/unit', () => {
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.results.imported).toBe(1);
-    expect(state.insertedRows[0]).toMatchObject({ sku_id: null, unit_sku_master_id: null, mrp: '12.50', mfd: '2025-01-02' });
+    expect(state.insertedRows[0]).toMatchObject({ sku_id: null, unit_sku_master_id: 'master-1', mrp: '12.50', mfd: '2025-01-02', import_session_id: 'session-1', generation_batch_id: 'generation-1' });
   });
 
   it('replays completed sessions for the same request ID without a second quota charge', async () => {

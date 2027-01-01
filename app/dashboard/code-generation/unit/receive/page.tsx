@@ -12,11 +12,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { validateReceivedSerialRows, type ReceivedSerialRow } from '@/lib/phase1/uiWorkflows';
 import { validateGTIN } from '@/lib/gs1/gtin';
 import { classifyReceiveAttempt, nextReceiveRequestId, receiveErrorMessage } from '@/lib/erp/receiveAttempt';
+import { useOperationalContext } from '@/components/layout/OperationalContextProvider';
 
 type Sku = { id: string; sku_code: string; gtin: string | null; batch: string; expiry: string; mfd?: string | null; mrp?: string | number | null };
-type SaveAttempt = { id: string; payload: { rows: ReceivedSerialRow[] } };
+type SaveAttempt = { id: string; payload: { rows: ReceivedSerialRow[]; plant_id: string; production_line_id: string } };
 
 export default function ReceiveFromTrustTagsPage() {
+  const { plantId, lineId, plants, lines, loading: scopeLoading, error: scopeError } = useOperationalContext();
   const [skus, setSkus] = useState<Sku[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [country, setCountry] = useState('KE');
@@ -30,6 +32,8 @@ export default function ReceiveFromTrustTagsPage() {
   const [request, setRequest] = useState<{ id: string; status: string; at: string } | null>(null);
   const [requestId, setRequestId] = useState<string | null>(null);
   const [pendingAttempt, setPendingAttempt] = useState<SaveAttempt | null>(null);
+  const [verifiedSessionId, setVerifiedSessionId] = useState('');
+  const [linkingLegacy, setLinkingLegacy] = useState(false);
   const selected = useMemo(() => skus.find((item) => item.id === selectedId), [skus, selectedId]);
 
   useEffect(() => { fetch('/api/skus?scope=unit_master', { cache: 'no-store' }).then((r) => r.json()).then((out) => { const items = out.items || []; setSkus(items); if (items[0]) setSelectedId(items[0].id); }).catch(() => setMessage('Could not load products.')); }, []);
@@ -37,6 +41,7 @@ export default function ReceiveFromTrustTagsPage() {
   function validate(input: ReceivedSerialRow[]) {
     setRequestId(null);
     if (!selected) { setMessage('Select a product and batch before importing serials.'); return; }
+    if (scopeLoading || !plantId || !lineId) { setMessage(scopeError || 'Select an authorized plant and production line before importing serials.'); return; }
     const mrp = Number(selected.mrp);
     if (country === 'KE' && (!selected.sku_code.trim() || !selected.gtin || !validateGTIN(selected.gtin).valid || !selected.batch.trim() || !selected.expiry || !selected.mfd || selected.mrp == null || !Number.isFinite(mrp) || mrp < 0)) {
       setRows([]); setRejected(input.map((row) => ({ row, reason: 'The selected SKU Master record must contain SKU, valid GTIN, batch, manufacturing date, expiry, and MRP' }))); setImportSummary(null);
@@ -72,7 +77,7 @@ export default function ReceiveFromTrustTagsPage() {
     setBusy(true); setMessage('');
     const attempt = pendingAttempt || {
       id: nextReceiveRequestId(requestId, crypto.randomUUID()),
-      payload: { rows: rows.map((row) => ({ ...row, unit_sku_master_id: selected.id })) },
+      payload: { rows: rows.map((row) => ({ ...row, unit_sku_master_id: selected.id })), plant_id: plantId, production_line_id: lineId },
     };
     const activeRequestId = attempt.id;
     setPendingAttempt(attempt);
@@ -104,6 +109,7 @@ export default function ReceiveFromTrustTagsPage() {
         return;
       }
       setImportSummary(data?.results || null);
+      if (typeof data?.import_session_id === 'string') setVerifiedSessionId(data.import_session_id);
       setRequest({ id: activeRequestId, status: 'completed', at: new Date().toISOString() });
       setPendingAttempt(null);
       setRequestId(null);
@@ -113,6 +119,21 @@ export default function ReceiveFromTrustTagsPage() {
       setMessage(`Response uncertain: ${receiveErrorMessage(error, 'Could not confirm whether serials were saved.')} Retry with the same request ID and original rows.`);
     }
     finally { setBusy(false); }
+  }
+
+  async function linkVerifiedLegacyImport() {
+    if (!verifiedSessionId.trim() || !plantId || !lineId) { setMessage('Enter a verified ERP import session ID and select an authorized plant and line.'); return; }
+    setLinkingLegacy(true); setMessage('');
+    try {
+      const response = await fetch(`/api/erp/imports/${encodeURIComponent(verifiedSessionId.trim())}/link`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({ plant_id: plantId, production_line_id: lineId }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || 'Could not link the verified ERP import.');
+      setMessage(`${data.duplicate ? 'Import was already linked.' : 'Verified import linked.'} ${data.linked_count || 0} original serials are available in Print Center and scanner workflows.`);
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not link the verified ERP import.'); }
+    finally { setLinkingLegacy(false); }
   }
 
   function download() {
@@ -126,8 +147,9 @@ export default function ReceiveFromTrustTagsPage() {
     <div className="flex items-start justify-between gap-3"><div><h1 className="text-3xl font-semibold">Receive from TrustTags</h1><p className="mt-1 text-sm text-gray-600">Validate an approved serial list before it enters the unit serial ledger.</p></div><Button variant="outline" asChild><Link href="/dashboard/code-generation/unit">Back to Unit generation</Link></Button></div>
     {message && <Alert><AlertDescription>{message}</AlertDescription></Alert>}
     <Alert className="border-amber-200 bg-amber-50"><AlertDescription>Live connector: Awaiting provider API approval. CSV receipt remains available; no undocumented TrustTags endpoint is called.</AlertDescription></Alert>
-    <Card><CardHeader><CardTitle>Source and product</CardTitle><CardDescription>Credentials stay server-side; this screen never displays them.</CardDescription></CardHeader><CardContent className="grid gap-4 md:grid-cols-2"><div><Label>Country profile</Label><Select disabled={Boolean(pendingAttempt)} value={country} onValueChange={(value: string) => { setCountry(value); setRows([]); setRejected([]); setImportSummary(null); setRequestId(null); }}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="KE">Kenya</SelectItem></SelectContent></Select></div><div><Label>Portal</Label><Select value={provider} onValueChange={(value: string) => setProvider(value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="trusttags">TrustTags</SelectItem></SelectContent></Select></div><div><Label>Product and batch</Label><Select disabled={Boolean(pendingAttempt)} value={selectedId} onValueChange={(value: string) => { setSelectedId(value); setRows([]); setRejected([]); setImportSummary(null); setRequestId(null); }}><SelectTrigger><SelectValue placeholder="Select product" /></SelectTrigger><SelectContent>{skus.map((sku) => <SelectItem key={sku.id} value={sku.id}>{sku.sku_code} · {sku.batch} · GTIN {sku.gtin || 'not linked'}</SelectItem>)}</SelectContent></Select></div><div><Label>Expected accepted quantity (optional)</Label><Input disabled={Boolean(pendingAttempt)} type="number" min="1" value={expectedQuantity} onChange={(event) => { setExpectedQuantity(event.target.value); setRequestId(null); }} /></div><div className="flex items-end gap-2"><Button disabled={busy} onClick={() => void fetchApproved()}>Check provider status</Button><label><Input disabled={Boolean(pendingAttempt)} type="file" accept=".csv,text/csv" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) importCsv(file); }} /><Button type="button" variant="outline" asChild><span>Import CSV</span></Button></label></div></CardContent></Card>
-    <Card><CardHeader><CardTitle>Validation result</CardTitle><CardDescription>{rows.length} accepted · {rejected.length - rejected.filter((item) => item.reason.toLowerCase().includes('duplicate')).length} rejected · {rejected.filter((item) => item.reason.toLowerCase().includes('duplicate')).length} duplicate. Import rechecks company, product and batch server-side.</CardDescription></CardHeader><CardContent><div className="grid gap-4 md:grid-cols-2"><div><h3 className="font-medium text-green-700">Accepted</h3><div className="mt-2 max-h-48 overflow-auto text-sm">{rows.map((row, index) => <div key={`${String(row.serial_number)}-${index}`} className="border-b py-1 font-mono">{String(row.serial_number ?? row.serial)}</div>)}{!rows.length && <p className="text-gray-500">No accepted serials yet.</p>}</div></div><div><h3 className="font-medium text-red-700">Rejected and duplicate</h3><div className="mt-2 max-h-48 overflow-auto text-sm">{rejected.map((item, index) => <div key={index} className="border-b py-1">{String(item.row.serial_number ?? item.row.serial ?? 'blank')} · {item.reason}</div>)}{!rejected.length && <p className="text-gray-500">No rejected serials yet.</p>}</div></div></div>{importSummary && <p className="mt-3 text-sm">Server result: {importSummary.imported} imported · {importSummary.duplicates} duplicate · {importSummary.invalid} rejected.</p>}<div className="mt-4 flex flex-wrap gap-2"><Button disabled={busy || !rows.length} onClick={() => void saveAccepted()}>{pendingAttempt ? 'Retry same receipt request' : 'Confirm and save accepted serials'}</Button><Button variant="outline" disabled={!rows.length && !rejected.length} onClick={download}>Download reconciliation CSV</Button></div></CardContent></Card>
+    <Card><CardHeader><CardTitle>Source and product</CardTitle><CardDescription>Credentials stay server-side; this screen never displays them.</CardDescription></CardHeader><CardContent className="grid gap-4 md:grid-cols-2"><div><Label>Country profile</Label><Select disabled={Boolean(pendingAttempt)} value={country} onValueChange={(value: string) => { setCountry(value); setRows([]); setRejected([]); setImportSummary(null); setRequestId(null); }}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="KE">Kenya</SelectItem></SelectContent></Select></div><div><Label>Portal</Label><Select value={provider} onValueChange={(value: string) => setProvider(value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="trusttags">TrustTags</SelectItem></SelectContent></Select></div><div><Label>Product and batch</Label><Select disabled={Boolean(pendingAttempt)} value={selectedId} onValueChange={(value: string) => { setSelectedId(value); setRows([]); setRejected([]); setImportSummary(null); setRequestId(null); }}><SelectTrigger><SelectValue placeholder="Select product" /></SelectTrigger><SelectContent>{skus.map((sku) => <SelectItem key={sku.id} value={sku.id}>{sku.sku_code} · {sku.batch} · GTIN {sku.gtin || 'not linked'}</SelectItem>)}</SelectContent></Select></div><div className="rounded-md border p-3 text-sm"><Label>Plant and production line</Label><p className="mt-1">{scopeLoading ? 'Loading authorized work area…' : scopeError || (plantId && lineId ? `${plants.find((item) => item.id === plantId)?.name || 'Plant'} · ${lines.find((item) => item.id === lineId)?.name || 'Line'}` : 'Select an authorized plant and line from the work area selector above.')}</p></div><div><Label>Expected accepted quantity (optional)</Label><Input disabled={Boolean(pendingAttempt)} type="number" min="1" value={expectedQuantity} onChange={(event) => { setExpectedQuantity(event.target.value); setRequestId(null); }} /></div><div className="flex items-end gap-2"><Button disabled={busy} onClick={() => void fetchApproved()}>Check provider status</Button><label><Input disabled={Boolean(pendingAttempt)} type="file" accept=".csv,text/csv" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) importCsv(file); }} /><Button type="button" variant="outline" asChild><span>Import CSV</span></Button></label></div></CardContent></Card>
+    <Card><CardHeader><CardTitle>Validation result</CardTitle><CardDescription>{rows.length} accepted · {rejected.length - rejected.filter((item) => item.reason.toLowerCase().includes('duplicate')).length} rejected · {rejected.filter((item) => item.reason.toLowerCase().includes('duplicate')).length} duplicate. Import rechecks company, selected SKU Master, plant and line server-side.</CardDescription></CardHeader><CardContent><div className="grid gap-4 md:grid-cols-2"><div><h3 className="font-medium text-green-700">Accepted</h3><div className="mt-2 max-h-48 overflow-auto text-sm">{rows.map((row, index) => <div key={`${String(row.serial_number)}-${index}`} className="border-b py-1 font-mono">{String(row.serial_number ?? row.serial)}</div>)}{!rows.length && <p className="text-gray-500">No accepted serials yet.</p>}</div></div><div><h3 className="font-medium text-red-700">Rejected and duplicate</h3><div className="mt-2 max-h-48 overflow-auto text-sm">{rejected.map((item, index) => <div key={index} className="border-b py-1">{String(item.row.serial_number ?? item.row.serial ?? 'blank')} · {item.reason}</div>)}{!rejected.length && <p className="text-gray-500">No rejected serials yet.</p>}</div></div></div>{importSummary && <p className="mt-3 text-sm">Server result: {importSummary.imported} imported · {importSummary.duplicates} duplicate · {importSummary.invalid} rejected.</p>}<div className="mt-4 flex flex-wrap gap-2"><Button disabled={busy || !rows.length || (!pendingAttempt && (scopeLoading || !plantId || !lineId))} onClick={() => void saveAccepted()}>{pendingAttempt ? 'Retry same receipt request' : 'Confirm and save accepted serials'}</Button><Button variant="outline" disabled={!rows.length && !rejected.length} onClick={download}>Download reconciliation CSV</Button></div></CardContent></Card>
     {request && <Card><CardHeader><CardTitle>Receipt reconciliation</CardTitle></CardHeader><CardContent className="text-sm"><p>Request ID: <span className="font-mono">{request.id}</span></p><p>Status: {request.status}</p><p>Timestamp: {new Date(request.at).toLocaleString()}</p><p className="mt-2 text-gray-600">Provider responses are recorded idempotently. Live TrustTags retrieval remains unavailable until the official API contract and sandbox are approved. CSV serials are saved through the existing company-scoped ERP ingestion path.</p></CardContent></Card>}
+    <Card><CardHeader><CardTitle>Link a verified historical import</CardTitle><CardDescription>For imports received before plant and line association was added. The server checks the completed ERP session’s accepted serial list; it does not infer a link from SKU or batch names.</CardDescription></CardHeader><CardContent className="flex flex-col gap-3 sm:flex-row"><Input aria-label="Verified ERP import session ID" placeholder="ERP import session UUID" value={verifiedSessionId} onChange={(event) => setVerifiedSessionId(event.target.value)} /><Button disabled={linkingLegacy || !verifiedSessionId.trim() || !plantId || !lineId} onClick={() => void linkVerifiedLegacyImport()}>{linkingLegacy ? 'Linking verified serials…' : 'Link verified import'}</Button></CardContent></Card>
   </div>;
 }

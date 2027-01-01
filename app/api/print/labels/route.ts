@@ -90,9 +90,18 @@ export async function GET(req: Request) {
     if (!items.length) return NextResponse.json({ error: 'No labels found for this batch and packaging level' }, { status: 404 });
     let codeType = 'DATAMATRIX';
     if (level === 'unit') {
-      const { data: batch } = await getSupabaseAdmin().from('code_generation_batches').select('symbol_type').eq('company_id', context.companyId).eq('id', generationBatchId).maybeSingle();
       codeType = 'DATAMATRIX';
-      return NextResponse.json({ items: items.map((item) => ({ ...item, code_type: codeType, packaging_level: level })) });
+      const dispositions: any[] = [];
+      for (let start = 0; start < items.length; start += 500) {
+        const ids = items.slice(start, start + 500).map((item) => item.id);
+        const { data, error } = await getSupabaseAdmin().from('label_dispositions').select('label_unit_id,disposition,created_at')
+          .eq('company_id', context.companyId).in('label_unit_id', ids).order('created_at', { ascending: false });
+        if (error) return NextResponse.json({ error: 'Unable to verify accepted unit labels' }, { status: 500 });
+        dispositions.push(...(data || []));
+      }
+      const accepted = filterAcceptedUnitLabels(items, dispositions);
+      if (!accepted.length) return NextResponse.json({ error: 'No accepted unit labels remain in this batch', available_quantity: 0 }, { status: 404 });
+      return NextResponse.json({ items: accepted.map((item) => ({ ...item, code_type: codeType, packaging_level: level })) });
     }
     return NextResponse.json({ items: items.map((item) => ({ ...item, serial: item.sscc, payload: item.sscc_with_ai || `(00)${item.sscc}`, gtin: null, batch: null, code_type: 'GS1_128', packaging_level: level })) });
   }

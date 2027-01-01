@@ -20,7 +20,7 @@ export async function GET(req: Request) {
   if (lineId && (!plantId || !await canUseLine(context, plantId, lineId))) return NextResponse.json({ error: 'You do not have access to this production line.' }, { status: 403 });
   const limit = 50;
   let query = admin.from('code_generation_batches')
-    .select('id,generation_family,sku_code_snapshot,gtin_snapshot,product_batch_snapshot,generated_qty,created_at,status,plant_id,production_line_id')
+    .select('id,generation_family,source,batch_kind,import_session_id,sku_code_snapshot,gtin_snapshot,product_batch_snapshot,generated_qty,created_at,status,plant_id,production_line_id')
     .eq('company_id', context.companyId).in('status', ['SUCCESS','PARTIAL_FAILED'])
     .order('created_at', { ascending: false }).range(offset, offset + limit);
   if (generationBatchId) query = query.eq('id', generationBatchId);

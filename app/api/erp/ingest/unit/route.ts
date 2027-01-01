@@ -1,7 +1,7 @@
 import { insertUnitBatchWithFallback } from '@/lib/erp/unitInsert';
 import { apiJson } from '@/lib/api/response';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
-import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
+import { canUseLine, hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 import { writeAuditLog } from '@/lib/audit';
 import { generateCanonicalGS1 } from '@/lib/gs1Canonical';
 import { validateGTIN } from '@/lib/gs1/gtin';
@@ -15,6 +15,7 @@ import {
   computeErpImportRequestHash,
   ErpImportIdempotencyError,
 } from '@/lib/erp/importSessions';
+import { createCodeGenerationBatch, updateCodeGenerationBatch } from '@/lib/codeGeneration/batches';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -31,7 +32,12 @@ type ImportResults = {
 type UnitInsertRow = {
   company_id: string;
   sku_id: string | null;
-  unit_sku_master_id: string | null;
+  unit_sku_master_id: string;
+  generation_batch_id?: string;
+  import_session_id?: string;
+  plant_id?: string;
+  production_line_id?: string;
+  sku_code: string;
   gtin: string;
   batch: string;
   mfd: string;
@@ -42,6 +48,10 @@ type UnitInsertRow = {
   code_mode: 'GS1';
   payload: string;
 };
+
+function labelIdentifierKey(gtin: string, serial: string) {
+  return `${gtin}\u0000${serial}`;
+}
 
 async function resolveAuthCompany(req: Request) {
   const { context, response } = await phase1Context(false, req);
@@ -54,7 +64,7 @@ async function resolveAuthCompany(req: Request) {
     return { error: apiJson({ error: 'Company profile not found.' }, { status: 404 }) };
   }
 
-  return { companyId: context.companyId, companyName: company.company_name || '', userId: context.userId };
+  return { companyId: context.companyId, companyName: company.company_name || '', userId: context.userId, context };
 }
 
 function isUniqueViolation(error: any) {
@@ -118,7 +128,7 @@ export async function POST(req: Request) {
     const auth = await resolveAuthCompany(req);
     if ('error' in auth) return auth.error;
 
-    const { companyId, userId } = auth;
+    const { companyId, userId, context } = auth;
     companyIdForSession = companyId;
     userIdForSession = userId;
     const admin = getSupabaseAdmin();
@@ -142,6 +152,8 @@ export async function POST(req: Request) {
 
     const body = await req.json().catch(() => ({}));
     const rows = Array.isArray(body.rows) ? body.rows : [];
+    const plantId = typeof body.plant_id === 'string' ? body.plant_id.trim() : '';
+    const productionLineId = typeof body.production_line_id === 'string' ? body.production_line_id.trim() : '';
     results.total = rows.length;
 
     if (rows.length === 0) {
@@ -158,6 +170,13 @@ export async function POST(req: Request) {
       );
     }
 
+    if (!plantId || !productionLineId) {
+      return apiJson(normalizedError('operational_scope_required', 'Select an authorized plant and production line before importing serials.'), { status: 400 });
+    }
+    if (!await canUseLine(context, plantId, productionLineId)) {
+      return apiJson(normalizedError('operational_scope_forbidden', 'You do not have access to the selected plant and production line.'), { status: 403 });
+    }
+
     const requestId =
       req.headers.get('Idempotency-Key') ||
       req.headers.get('Idempotency-key') ||
@@ -170,7 +189,7 @@ export async function POST(req: Request) {
       actor: userId,
       importType: 'unit',
       idempotencyKey: requestId,
-      requestHash: computeErpImportRequestHash(rows),
+      requestHash: computeErpImportRequestHash([rows, plantId, productionLineId]),
       totalRows: rows.length,
     });
 
@@ -189,7 +208,7 @@ export async function POST(req: Request) {
     // request may carry CSV metadata for consistency checks, but never as the
     // source of truth for a selected master record. Resolve after the idempotency
     // replay check so a retry returns its original terminal response.
-    const requestedMasterIds: string[] = rows.map((row: any) => firstNonBlank(row, ['unit_sku_master_id', 'unitSkuMasterId'])).filter((id: string) => Boolean(id));
+    const requestedMasterIds: string[] = rows.flatMap((row: any) => valuesFor(row, ['unit_sku_master_id', 'unitSkuMasterId'])).filter((id: string) => Boolean(id));
     const masterIds = [...new Set<string>(requestedMasterIds)];
     const mastersById = new Map<string, { id: string; sku_code: string; gtin: string; batch: string; expiry: string; mfd: string; mrp: string }>();
     const failSelectedMaster = async (code: string, message: string) => {
@@ -238,16 +257,20 @@ export async function POST(req: Request) {
     const auditIssues: Array<Record<string, any>> = [];
     const seenSerialKeys = new Set<string>();
     const validRows: UnitInsertRow[] = [];
-    const acceptedSerials: string[] = [];
     const duplicateSerials: string[] = [];
+    const acceptedLabelReferences: Array<{ id: string; serial: string; gtin: string; generation_batch_id: string; unit_sku_master_id: string; row: number }> = [];
+    const validRowNumbers = new Map<string, number>();
 
     for (let idx = 0; idx < rows.length; idx++) {
       const row = rows[idx];
       const rowNum = idx + 1;
 
       try {
-        const requestedMasterId = firstNonBlank(row, ['unit_sku_master_id', 'unitSkuMasterId']);
+        const requestedMasterValues = valuesFor(row, ['unit_sku_master_id', 'unitSkuMasterId']);
+        if (new Set(requestedMasterValues).size > 1) throw new Error('Conflicting selected SKU Master identifiers were supplied for this row.');
+        const requestedMasterId = requestedMasterValues[0] || '';
         const master = requestedMasterId ? mastersById.get(requestedMasterId) : undefined;
+        if (requestedMasterId && !master) throw new Error('Selected SKU Master record was not found in this company or is inactive. Refresh products and try again.');
         const conflict = master ? metadataConflict(row, master) : null;
         if (conflict) throw new Error(conflict);
 
@@ -423,10 +446,15 @@ export async function POST(req: Request) {
           mrp,
         });
 
+        if (!unitSkuMasterId) {
+          throw new Error('An exact active company SKU Master match is required for imported serials. Select the SKU Master record or correct the supplied metadata.');
+        }
+
         validRows.push({
           company_id: companyId,
           sku_id: skuId,
           unit_sku_master_id: unitSkuMasterId,
+          sku_code: skuCode,
           gtin: finalGtin,
           batch,
           mfd: normalizedMfd,
@@ -437,6 +465,7 @@ export async function POST(req: Request) {
           code_mode: 'GS1',
           payload,
         });
+        validRowNumbers.set(labelIdentifierKey(finalGtin, serialNumber), rowNum);
       } catch (rowError: any) {
         results.errors.push({ row: rowNum, error: rowError.message || 'Row processing failed' });
         auditIssues.push({ row: rowNum, category: 'invalid', reason: rowError.message || 'Row processing failed' });
@@ -444,7 +473,45 @@ export async function POST(req: Request) {
       }
     }
 
+    const importBatchByMaster = new Map<string, { id: string; rows: UnitInsertRow[] }>();
     if (validRows.length > 0) {
+      const rowsByMaster = new Map<string, UnitInsertRow[]>();
+      for (const row of validRows) {
+        const group = rowsByMaster.get(row.unit_sku_master_id) || [];
+        group.push(row);
+        rowsByMaster.set(row.unit_sku_master_id, group);
+      }
+      for (const [masterId, group] of rowsByMaster) {
+        const representative = group[0];
+        const created = await createCodeGenerationBatch({
+          companyId,
+          plantId,
+          productionLineId,
+          generationFamily: 'UNIT',
+          source: 'ERP',
+          batchKind: 'imported',
+          importSessionId: sessionId,
+          unitSkuMasterId: masterId,
+          skuId: representative.sku_id,
+          skuCodeSnapshot: representative.sku_code,
+          gtinSnapshot: representative.gtin,
+          productBatchSnapshot: representative.batch,
+          codeMode: 'GS1',
+          symbolType: 'DATAMATRIX',
+          requestedQty: group.length,
+          requestId: `erp-import:${sessionId}:${masterId}`,
+          createdBy: userId,
+          meta: { origin: 'imported', source: 'ERP', import_session_id: sessionId, unit_sku_master_id: masterId },
+        });
+        importBatchByMaster.set(masterId, { id: created.id, rows: group });
+        for (const row of group) {
+          row.generation_batch_id = created.id;
+          row.import_session_id = sessionId;
+          row.plant_id = plantId;
+          row.production_line_id = productionLineId;
+        }
+      }
+
       const BATCH_SIZE = 1000;
 
       for (let i = 0; i < validRows.length; i += BATCH_SIZE) {
@@ -458,6 +525,10 @@ export async function POST(req: Request) {
         });
 
         if (!decision.allow) {
+          await Promise.all([...importBatchByMaster.values()].map(({ id, rows: groupedRows }) => updateCodeGenerationBatch({
+            batchId: id, status: 'FAILED', generatedQty: 0, failedQty: groupedRows.length,
+            meta: { failure: 'quota_denied', import_session_id: sessionId },
+          })));
           const payload = {
             error: String(decision.reason_code || '').toUpperCase().includes('QUOTA_EXCEEDED')
               ? 'Quota exceeded. Please purchase add-ons.'
@@ -492,8 +563,19 @@ export async function POST(req: Request) {
         });
 
         const { inserted, canRefund } = insertion;
-        acceptedSerials.push(...insertion.acceptedSerials);
         duplicateSerials.push(...insertion.duplicateSerials);
+        for (const label of insertion.acceptedLabels) {
+          const acceptedRow = batch.find((row) => row.serial === label.serial && row.gtin === label.gtin);
+          if (!acceptedRow?.generation_batch_id || !acceptedRow.unit_sku_master_id) throw new Error('Accepted label could not be associated with its exact imported SKU Master batch.');
+          acceptedLabelReferences.push({
+            id: label.id,
+            serial: label.serial,
+            gtin: label.gtin,
+            generation_batch_id: acceptedRow.generation_batch_id,
+            unit_sku_master_id: acceptedRow.unit_sku_master_id,
+            row: validRowNumbers.get(labelIdentifierKey(label.gtin, label.serial)) || 0,
+          });
+        }
         let fatalError = insertion.fatalError;
         const refundQty = canRefund ? batch.length - inserted : 0;
         if (refundQty > 0) {
@@ -509,6 +591,10 @@ export async function POST(req: Request) {
         results.imported += inserted;
 
         if (fatalError) {
+          await Promise.all([...importBatchByMaster.values()].map(({ id, rows: groupedRows }) => {
+            const generated = groupedRows.filter((row) => acceptedLabelReferences.some((accepted) => accepted.generation_batch_id === id && accepted.gtin === row.gtin && accepted.serial === row.serial)).length;
+            return updateCodeGenerationBatch({ batchId: id, status: generated ? 'PARTIAL_FAILED' : 'FAILED', generatedQty: generated, failedQty: groupedRows.length - generated, meta: { failure: String(fatalError), import_session_id: sessionId } });
+          }));
           const payload = {
             error: `Failed to import units: ${fatalError}`,
             results,
@@ -533,14 +619,25 @@ export async function POST(req: Request) {
           return apiJson(payload, { status: 500 });
         }
       }
+
+      await Promise.all([...importBatchByMaster.values()].map(({ id, rows: groupedRows }) => {
+        const generated = groupedRows.filter((row) => acceptedLabelReferences.some((accepted) => accepted.generation_batch_id === id && accepted.gtin === row.gtin && accepted.serial === row.serial)).length;
+        return updateCodeGenerationBatch({ batchId: id, status: 'SUCCESS', generatedQty: generated, failedQty: 0, meta: { accepted_count: generated, import_session_id: sessionId } });
+      }));
     }
 
     const responsePayload = {
       success: true,
       message: `Imported ${results.imported} unit codes. ${results.duplicates} duplicates skipped. ${results.invalid} invalid rows.`,
       results,
+      import_session_id: sessionId,
+      imported_batches: [...importBatchByMaster.values()].map(({ id, rows: groupedRows }) => ({
+        generation_batch_id: id,
+        unit_sku_master_id: groupedRows[0]?.unit_sku_master_id,
+        accepted_count: groupedRows.filter((row) => acceptedLabelReferences.some((accepted) => accepted.generation_batch_id === id && accepted.gtin === row.gtin && accepted.serial === row.serial)).length,
+      })),
       row_results: [
-        ...acceptedSerials.map((serial) => ({ row: rows.findIndex((row: any) => String(row.serial_number || row.SERIAL_NUMBER || row.serial || '').trim() === serial) + 1, serial, status: 'accepted' })),
+        ...acceptedLabelReferences.map(({ row, ...label }) => ({ ...label, row, status: 'accepted' })),
         ...duplicateSerials.map((serial) => ({ row: rows.findIndex((row: any) => String(row.serial_number || row.SERIAL_NUMBER || row.serial || '').trim() === serial) + 1, serial, status: 'duplicate', reason: 'Serial already exists for this company' })),
         ...auditIssues.map((issue) => ({ row: issue.row, serial: issue.serial_number || '', status: issue.category === 'duplicate' ? 'duplicate' : 'rejected', reason: issue.reason })),
       ],

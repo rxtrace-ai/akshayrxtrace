@@ -115,6 +115,7 @@ export async function POST(req: Request) {
   const role = getCurrentUserRole(context);
   const templateKey = String(body?.template_key || 'standard-unit').trim().slice(0, 80);
   const checksum = body?.checksum_sha256 == null ? null : String(body.checksum_sha256);
+  const reprintReason = body?.reprint_reason == null ? null : String(body.reprint_reason).trim().slice(0, 500);
   const skuCode = body?.sku_code ? String(body.sku_code).trim().toUpperCase() : null;
   const productBatch = body?.product_batch ? String(body.product_batch).trim() : null;
   const packagingLevel = body?.packaging_level ? String(body.packaging_level).trim().toLowerCase() : null;
@@ -122,6 +123,7 @@ export async function POST(req: Request) {
   if (!['pdf','png','jpg','zpl','epl','csv','txt'].includes(format) || !Number.isInteger(itemCount) || itemCount < 1 || itemCount > 100000 || !requestId || requestId.length > 120 || (checksum && !/^[a-f0-9]{64}$/i.test(checksum))) {
     return NextResponse.json({ error: 'A supported format and valid item_count are required' }, { status: 400 });
   }
+  if (body?.status === 'reprinted' && !reprintReason) return NextResponse.json({ error: 'A reason is required when reprinting labels.' }, { status: 400 });
   if ((skuCode || productBatch || packagingLevel || generationBatchIds.length) && (!skuCode || !productBatch || !['unit','box','carton','pallet'].includes(packagingLevel || '') || !generationBatchIds.length)) return NextResponse.json({ error: 'SKU, batch, packaging level and resolved generation batches are required together' }, { status: 400 });
   if (!plantId || !productionLineId) return NextResponse.json({ error: 'Select a plant and production line before creating a print job.' }, { status: 400 });
   const admin = getSupabaseAdmin();
@@ -137,12 +139,13 @@ export async function POST(req: Request) {
   const batchId = body?.generation_batch_id ? String(body.generation_batch_id) : null;
   const resolvedBatchIds: string[] = generationBatchIds.length ? generationBatchIds : batchId ? [batchId] : [];
   if (resolvedBatchIds.length) {
-    let batchQuery = admin.from('code_generation_batches').select('id,plant_id,production_line_id,sku_code_snapshot,product_batch_snapshot,generation_family').eq('company_id', context.companyId).in('id', resolvedBatchIds);
+    let batchQuery = admin.from('code_generation_batches').select('id,plant_id,production_line_id,batch_kind,import_session_id,sku_code_snapshot,product_batch_snapshot,generation_family').eq('company_id', context.companyId).in('id', resolvedBatchIds);
     if (skuCode) batchQuery = batchQuery.ilike('sku_code_snapshot', skuCode).ilike('product_batch_snapshot', productBatch!);
     const { data: batches, error: batchError } = await batchQuery;
     if (batchError) return NextResponse.json({ error: 'Unable to verify generation batch ownership' }, { status: 500 });
     if ((batches || []).length !== resolvedBatchIds.length) return NextResponse.json({ error: 'Generation batch does not match the selected company, SKU and batch' }, { status: 404 });
     for (const batch of batches || []) if (!await canAccessGenerationBatch(context, batch)) return NextResponse.json({ error: 'You do not have access to one or more selected generation batches.' }, { status: 403 });
+    if ((batches || []).some((batch: any) => batch.batch_kind === 'imported' && (!batch.import_session_id || batch.plant_id !== plantId || batch.production_line_id !== productionLineId))) return NextResponse.json({ error: 'Imported label print scope must match its verified import batch plant and production line.' }, { status: 403 });
     if (packagingLevel && (batches || []).some((batch: any) => (packagingLevel === 'unit' ? batch.generation_family !== 'UNIT' : batch.generation_family !== 'SSCC'))) return NextResponse.json({ error: 'Generation batch packaging level does not match the selection' }, { status: 400 });
   }
   const references: string[] = Array.isArray(body?.label_references) ? body.label_references.map((value:unknown)=>String(value)) : [];
@@ -180,7 +183,7 @@ export async function POST(req: Request) {
   const { data: existing, error: existingError } = await admin.from('print_manifests').select('*').eq('company_id', context.companyId).eq('request_id', requestId).maybeSingle();
   if (existingError) return NextResponse.json({ error: 'Unable to check print request history' }, { status: 500 });
   if (existing) {
-    if (existing.format !== format || existing.item_count !== itemCount || existing.generation_batch_id !== manifestBatchId || existing.template_key !== templateKey || existing.checksum_sha256 !== checksum || (existing.sku_code_snapshot || null) !== skuCode || (existing.product_batch_snapshot || null) !== productBatch || (existing.packaging_level || null) !== packagingLevel) return NextResponse.json({ error: 'Request ID was reused with different print details' }, { status: 409 });
+    if (existing.format !== format || existing.item_count !== itemCount || existing.generation_batch_id !== manifestBatchId || existing.template_key !== templateKey || existing.checksum_sha256 !== checksum || (existing.reprint_reason || null) !== reprintReason || (existing.sku_code_snapshot || null) !== skuCode || (existing.product_batch_snapshot || null) !== productBatch || (existing.packaging_level || null) !== packagingLevel) return NextResponse.json({ error: 'Request ID was reused with different print details' }, { status: 409 });
     return NextResponse.json({ item: existing, duplicate: true });
   }
   const { data, error } = await admin.from('print_manifests').insert({
@@ -188,6 +191,7 @@ export async function POST(req: Request) {
     sku_name_snapshot: selectedSku?.sku_name || null, sku_code_snapshot: selectionMetadata?.sku_code_snapshot || null, product_batch_snapshot: selectionMetadata?.product_batch_snapshot || null, packaging_level: selectionMetadata?.packaging_level || null, generation_batch_ids: selectionMetadata?.generation_batch_ids.length ? selectionMetadata.generation_batch_ids : null,
     request_id: requestId, template_key: templateKey, format, item_count: itemCount, checksum_sha256: checksum,
     status: body?.status === 'reprinted' ? 'reprinted' : 'generated', exported_at: new Date().toISOString(),
+    reprint_reason: reprintReason,
     printer_name: body?.printer_name ? String(body.printer_name).slice(0, 120) : null,
     printer_model: body?.printer_model ? String(body.printer_model).slice(0, 120) : null,
     gtin_snapshot: body?.gtin ? String(body.gtin).slice(0, 32) : null,
