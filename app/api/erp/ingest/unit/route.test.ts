@@ -1,108 +1,238 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
-const mockState = vi.hoisted(() => ({
-  userId: "user-1",
-  sessionMode: "replay" as "replay" | "in_progress",
-}));
-
-vi.mock("@/lib/supabase/server", () => ({
-  supabaseServer: async () => ({
-    auth: {
-      getUser: async () => ({
-        data: { user: { id: mockState.userId } },
-        error: null,
-      }),
-    },
-  }),
+const state = vi.hoisted(() => ({
+  sessionMode: 'new' as 'new' | 'replay' | 'in_progress',
+  masters: [] as any[],
+  existingSerials: new Set<string>(),
+  uniqueConflictSerial: null as string | null,
+  insertedRows: [] as any[],
+  masterLookupCompanies: [] as string[],
+  completions: [] as any[],
+  consumption: [] as any[],
+  refunds: [] as any[],
 }));
 
 vi.mock('@/lib/phase1/auth', () => ({
-  phase1Context: async () => ({ context: { userId: mockState.userId, companyId: 'company-1', isOwner: true, seatRole: null } }),
+  phase1Context: async () => ({ context: { userId: 'user-1', companyId: 'company-1', isOwner: true, seatRole: null } }),
   hasPermission: () => true,
   permissionError: () => Response.json({ error: 'Forbidden' }, { status: 403 }),
 }));
 
-vi.mock("@/lib/supabase/admin", () => ({
+vi.mock('@/lib/supabase/admin', () => ({
   getSupabaseAdmin: () => ({
     from: (table: string) => {
-      if (table === "companies") {
-        return {
-          select: () => ({
-            eq: () => ({
-              single: async () => ({ data: { id: "company-1", company_name: "RxTrace Co" }, error: null }),
-              maybeSingle: async () => ({ data: { erp_ingestion_mode: "both" }, error: null }),
-            }),
+      if (table === 'companies') {
+        let selected = '';
+        const query = {
+          select: (fields: string) => { selected = fields; return query; },
+          eq: () => query,
+          maybeSingle: async () => ({ data: selected === 'company_name' ? { company_name: 'RxTrace Co' } : { erp_ingestion_mode: 'both' }, error: null }),
+        };
+        return query;
+      }
+      if (table === 'unit_sku_master') {
+        let company = '';
+        let ids: string[] = [];
+        const query = {
+          select: () => query,
+          eq: (field: string, value: string) => { if (field === 'company_id') company = value; return query; },
+          in: (_field: string, values: string[]) => { ids = values; return query; },
+          is: () => query,
+          maybeSingle: async () => ({ data: null, error: null }),
+          then: (resolve: (value: any) => void) => {
+            state.masterLookupCompanies.push(company);
+            resolve({ data: state.masters.filter((row) => row.company_id === company && ids.includes(row.id)), error: null });
+          },
+        };
+        return query;
+      }
+      if (table === 'labels_units') {
+        let serial = '';
+        const query = {
+          select: () => query,
+          eq: (field: string, value: string) => { if (field === 'serial') serial = value; return query; },
+          maybeSingle: async () => ({ data: state.existingSerials.has(serial) ? { id: `existing-${serial}` } : null, error: null }),
+          insert: (value: any) => ({
+            select: async () => {
+              const rows = Array.isArray(value) ? value : [value];
+              if (state.uniqueConflictSerial && rows.some((row) => row.serial === state.uniqueConflictSerial)) return { data: null, error: { code: '23505', message: 'duplicate serial' } };
+              if (rows.some((row) => row.mrp == null)) return { data: null, error: { code: '23502', message: 'mrp may not be null' } };
+              state.insertedRows.push(...rows);
+              return { data: rows.map((_, index) => ({ id: `inserted-${state.insertedRows.length}-${index}` })), error: null };
+            },
           }),
         };
+        return query;
       }
       throw new Error(`Unexpected table ${table}`);
     },
   }),
 }));
 
-vi.mock("@/lib/erp/importSessions", () => ({
+vi.mock('@/lib/unitSkuMasterLink', () => ({
+  resolveLegacySkuIdForCode: async () => null,
+  resolveExactUnitSkuMasterId: async () => null,
+}));
+
+vi.mock('@/lib/erp/importSessions', () => ({
   beginErpImportSession: async () => {
-    if (mockState.sessionMode === "in_progress") {
-      return { mode: "in_progress", sessionId: "session-1" };
-    }
-    return {
-      mode: "replay",
-      sessionId: "session-1",
-      responseStatus: 200,
-      result: { success: true, replay: true, imported: 3 },
-    };
+    if (state.sessionMode === 'in_progress') return { mode: 'in_progress', sessionId: 'session-1' };
+    if (state.sessionMode === 'replay') return { mode: 'replay', sessionId: 'session-1', responseStatus: 200, result: { success: true, replay: true, imported: 5 } };
+    return { mode: 'new', sessionId: 'session-1' };
   },
-  completeErpImportSession: async () => undefined,
-  computeErpImportRequestHash: () => "hash-1",
+  completeErpImportSession: async (input: any) => { state.completions.push(input); },
+  computeErpImportRequestHash: () => 'hash-1',
   ErpImportIdempotencyError: class extends Error {},
 }));
 
-vi.mock("@/lib/audit", () => ({
-  writeAuditLog: async () => undefined,
+vi.mock('@/lib/entitlement/enforce', () => ({
+  enforceEntitlement: async (input: any) => { state.consumption.push(input); return { allow: true, reason_code: 'ALLOWED' }; },
+  refundEntitlement: async (input: any) => { state.refunds.push(input); return { ok: true }; },
 }));
 
-describe("POST /api/erp/ingest/unit", () => {
+vi.mock('@/lib/audit', () => ({ writeAuditLog: async () => undefined }));
+
+const master = (overrides: Record<string, unknown> = {}) => ({
+  id: 'master-1', company_id: 'company-1', sku_code: 'SKU1', gtin: '09506000134352', batch: 'LOT-1',
+  mfd: '2025-01-02', expiry: '2027-01-02', mrp: '12.50', ...overrides,
+});
+
+function serialRows(count = 5, extra: Record<string, unknown> = {}, includeMaster = true) {
+  return Array.from({ length: count }, (_, index) => ({
+    ...(includeMaster ? { unit_sku_master_id: 'master-1' } : {}),
+    serial_number: `TT-${index + 1}`,
+    ...extra,
+  }));
+}
+
+async function post(rows: any[], key = 'request-1') {
+  const { POST } = await import('./route');
+  return (await POST(new Request('http://localhost/api/erp/ingest/unit', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify({ rows }),
+  })))!;
+}
+
+describe('POST /api/erp/ingest/unit', () => {
   beforeEach(() => {
-    mockState.userId = "user-1";
-    mockState.sessionMode = "replay";
+    state.sessionMode = 'new';
+    state.masters = [master()];
+    state.existingSerials = new Set();
+    state.uniqueConflictSerial = null;
+    state.insertedRows = [];
+    state.masterLookupCompanies = [];
+    state.completions = [];
+    state.consumption = [];
+    state.refunds = [];
   });
 
-  it("replays completed import sessions by idempotency key", async () => {
-    const { POST } = await import("@/app/api/erp/ingest/unit/route");
-    const req = new Request("http://localhost/api/erp/ingest/unit", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Idempotency-Key": "idem-unit-1",
-      },
-      body: JSON.stringify({ rows: [{ sku_code: "SKU1" }] }),
-    });
+  it('imports five serials with the selected SKU Master metadata under the actual NOT NULL MRP schema', async () => {
+    const schema = readFileSync(resolve(process.cwd(), 'tests/phase0/fixtures/catalog-public-tables.sql'), 'utf8');
+    const labelsUnits = schema.match(/CREATE TABLE public\."labels_units" \(([\s\S]*?)\n\);/)?.[1] || '';
+    expect(labelsUnits).toMatch(/"mrp" numeric\(10,2\) NOT NULL/);
 
-    const res = (await POST(req))!;
-    const json = await res.json();
-
-    expect(res.status).toBe(200);
-    expect(json.success).toBe(true);
-    expect(json.replay).toBe(true);
+    const response = await post(serialRows());
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.results).toMatchObject({ total: 5, imported: 5, invalid: 0, duplicates: 0 });
+    expect(state.masterLookupCompanies).toEqual(['company-1']);
+    expect(state.insertedRows.map((row) => row.serial)).toEqual(['TT-1', 'TT-2', 'TT-3', 'TT-4', 'TT-5']);
+    expect(state.insertedRows.every((row) => row.mrp === '12.50' && row.mfd === '2025-01-02' && row.expiry === '2027-01-02')).toBe(true);
+    expect(state.insertedRows.every((row) => row.unit_sku_master_id === 'master-1' && row.gtin === '09506000134352' && row.batch === 'LOT-1')).toBe(true);
+    expect(state.consumption).toHaveLength(1);
+    expect(state.consumption[0]).toMatchObject({ quantity: 5 });
   });
 
-  it("rejects concurrent imports with the same in-flight idempotency key", async () => {
-    mockState.sessionMode = "in_progress";
-    const { POST } = await import("@/app/api/erp/ingest/unit/route");
-    const req = new Request("http://localhost/api/erp/ingest/unit", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Idempotency-Key": "idem-unit-1",
-      },
-      body: JSON.stringify({ rows: [{ sku_code: "SKU1" }] }),
-    });
+  it.each([
+    ['MRP', { mrp: null }],
+    ['manufacturing date', { mfd: null }],
+  ])('rejects missing %s from the selected master before entitlement consumption', async (_field, missing) => {
+    state.masters = [master(missing)];
+    const response = await post(serialRows());
+    const body = await response.json();
+    expect(response.status).toBe(400);
+    expect(body.error.message).toContain('missing or has invalid required');
+    expect(state.consumption).toHaveLength(0);
+    expect(state.insertedRows).toHaveLength(0);
+  });
 
-    const res = (await POST(req))!;
-    const json = await res.json();
+  it.each([
+    ['SKU', { sku_code: 'OTHER' }],
+    ['GTIN', { gtin: '09506000134360' }],
+    ['batch', { batch: 'WRONG-LOT' }],
+    ['expiry date', { expiry_date: '2028-01-02' }],
+    ['manufacturing date', { mfd: '2025-02-02' }],
+    ['MRP', { mrp: '90.00' }],
+  ])('rejects conflicting CSV %s before entitlement consumption', async (_field, mismatch) => {
+    const response = await post(serialRows(5, mismatch));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.results).toMatchObject({ imported: 0, invalid: 5 });
+    expect(body.results.errors[0].error.toLowerCase()).toContain(`${String(_field).toLowerCase()} does not match`);
+    expect(state.consumption).toHaveLength(0);
+    expect(state.insertedRows).toHaveLength(0);
+  });
 
-    expect(res.status).toBe(409);
-    expect(json.error.code).toBe("REQUEST_FAILED");
-    expect(json.error.message).toContain("already processing");
+  it('does not resolve another company’s SKU Master record', async () => {
+    state.masters = [master({ company_id: 'company-2' })];
+    const response = await post(serialRows());
+    const body = await response.json();
+    expect(response.status).toBe(400);
+    expect(body.error.code).toBe('SKU_MASTER_NOT_FOUND');
+    expect(state.masterLookupCompanies).toEqual(['company-1']);
+    expect(state.consumption).toHaveLength(0);
+  });
+
+  it('keeps duplicate protection company scoped and does not charge an existing serial twice', async () => {
+    state.existingSerials.add('TT-1');
+    const response = await post(serialRows());
+    const body = await response.json();
+    expect(body.results).toMatchObject({ imported: 4, duplicates: 1, invalid: 0 });
+    expect(state.consumption).toHaveLength(1);
+    expect(state.consumption[0].quantity).toBe(4);
+    expect(state.insertedRows.map((row) => row.serial)).not.toContain('TT-1');
+  });
+
+  it('refunds quota for a duplicate found during insertion after quota consumption', async () => {
+    state.uniqueConflictSerial = 'TT-3';
+    const response = await post(serialRows());
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.results).toMatchObject({ imported: 4, duplicates: 1 });
+    expect(state.consumption[0].quantity).toBe(5);
+    expect(state.refunds).toHaveLength(1);
+    expect(state.refunds[0]).toMatchObject({ quantity: 1, consumptionRequestId: 'erp:unit_ingest:session-1:batch:0' });
+  });
+
+  it('continues to accept generic ERP rows carrying all required metadata', async () => {
+    const response = await post(serialRows(1, {
+      sku_code: 'SKU1', gtin: '09506000134352', batch: 'LOT-1', expiry_date: '2027-01-02',
+      mfd: '2025-01-02', mrp: '12.50',
+    }, false));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.results.imported).toBe(1);
+    expect(state.insertedRows[0]).toMatchObject({ sku_id: null, unit_sku_master_id: null, mrp: '12.50', mfd: '2025-01-02' });
+  });
+
+  it('replays completed sessions for the same request ID without a second quota charge', async () => {
+    state.sessionMode = 'replay';
+    const response = await post(serialRows(), 'same-request');
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.replay).toBe(true);
+    expect(state.consumption).toHaveLength(0);
+    expect(state.insertedRows).toHaveLength(0);
+  });
+
+  it('returns processing for an in-flight session with the same request ID', async () => {
+    state.sessionMode = 'in_progress';
+    const response = await post(serialRows(), 'same-request');
+    const body = await response.json();
+    expect(response.status).toBe(409);
+    expect(body.error.message).toContain('already processing');
+    expect(body.error.code).toBe('IMPORT_IN_PROGRESS');
+    expect(state.consumption).toHaveLength(0);
   });
 });

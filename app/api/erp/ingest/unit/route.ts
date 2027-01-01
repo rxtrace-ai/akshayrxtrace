@@ -4,9 +4,11 @@ import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 import { writeAuditLog } from '@/lib/audit';
 import { generateCanonicalGS1 } from '@/lib/gs1Canonical';
+import { validateGTIN } from '@/lib/gs1/gtin';
 import { enforceEntitlement, refundEntitlement } from '@/lib/entitlement/enforce';
 import { UsageType } from '@/lib/entitlement/usageTypes';
 import { resolveExactUnitSkuMasterId, resolveLegacySkuIdForCode } from '@/lib/unitSkuMasterLink';
+import { normalizeBatch, normalizeDateInput, normalizeOptionalMrp, normalizeSkuCode } from '@/lib/unitSkuMaster';
 import {
   beginErpImportSession,
   completeErpImportSession,
@@ -30,11 +32,11 @@ type UnitInsertRow = {
   company_id: string;
   sku_id: string | null;
   unit_sku_master_id: string | null;
-  gtin: string | null;
+  gtin: string;
   batch: string;
-  mfd: string | null;
+  mfd: string;
   expiry: string;
-  mrp: string | null;
+  mrp: string;
   serial: string;
   gs1_payload: string;
   code_mode: 'GS1';
@@ -57,6 +59,46 @@ async function resolveAuthCompany(req: Request) {
 
 function isUniqueViolation(error: any) {
   return error?.code === '23505' || String(error?.message || '').toLowerCase().includes('unique');
+}
+
+function firstNonBlank(row: Record<string, any>, keys: string[]) {
+  for (const key of keys) {
+    const value = row?.[key];
+    if (value !== undefined && value !== null && String(value).trim() !== '') return String(value).trim();
+  }
+  return '';
+}
+
+function valuesFor(row: Record<string, any>, keys: string[]) {
+  return keys.map((key) => row?.[key]).filter((value) => value !== undefined && value !== null && String(value).trim() !== '').map((value) => String(value).trim());
+}
+
+function metadataConflict(row: Record<string, any>, master: { sku_code: string; gtin: string; batch: string; expiry: string; mfd: string; mrp: string }) {
+  const checks: Array<[string, string[], (value: string) => string]> = [
+    ['SKU', ['sku_code', 'SKU_CODE', 'sku', 'SKU'], (value) => value.trim().toUpperCase()],
+    ['GTIN', ['gtin', 'GTIN'], (value) => validateGTIN(value.trim()).normalized || value.trim()],
+    ['batch', ['batch', 'BATCH', 'batch_number', 'BATCH_NUMBER'], (value) => value.trim()],
+    ['expiry date', ['expiry_date', 'EXPIRY_DATE', 'expiry', 'EXPIRY', 'exp'], (value) => normalizeDateInput(value) || value.trim()],
+    ['manufacturing date', ['mfd', 'MFD', 'mfg_date', 'manufacturing_date', 'MANUFACTURING_DATE'], (value) => normalizeDateInput(value) || value.trim()],
+    ['MRP', ['mrp', 'MRP'], (value) => normalizeOptionalMrp(value) || value.trim()],
+  ];
+  const expected: Record<string, string> = {
+    SKU: master.sku_code,
+    GTIN: master.gtin,
+    batch: master.batch,
+    'expiry date': master.expiry,
+    'manufacturing date': master.mfd,
+    MRP: master.mrp,
+  };
+  for (const [label, keys, normalize] of checks) {
+    const supplied = valuesFor(row, keys).map(normalize);
+    if (supplied.some((value) => value !== expected[label])) return `${label} does not match the selected SKU Master record`;
+  }
+  return null;
+}
+
+function normalizedError(code: string, message: string) {
+  return { success: false, error: { code: code.toUpperCase(), message } };
 }
 
 export async function POST(req: Request) {
@@ -137,16 +179,61 @@ export async function POST(req: Request) {
     }
 
     if (session.mode === 'in_progress') {
-      return apiJson(
-        {
-          error: 'An ERP unit import with this idempotency key is already processing.',
-          code: 'import_in_progress',
-        },
-        { status: 409 }
-      );
+      return apiJson(normalizedError('import_in_progress', 'An ERP unit import with this idempotency key is already processing.'), { status: 409 });
     }
 
-    sessionId = session.sessionId;
+    const activeSessionId = session.sessionId;
+    sessionId = activeSessionId;
+
+    // Selected SKU Master IDs are resolved inside the authenticated company. The
+    // request may carry CSV metadata for consistency checks, but never as the
+    // source of truth for a selected master record. Resolve after the idempotency
+    // replay check so a retry returns its original terminal response.
+    const requestedMasterIds: string[] = rows.map((row: any) => firstNonBlank(row, ['unit_sku_master_id', 'unitSkuMasterId'])).filter((id: string) => Boolean(id));
+    const masterIds = [...new Set<string>(requestedMasterIds)];
+    const mastersById = new Map<string, { id: string; sku_code: string; gtin: string; batch: string; expiry: string; mfd: string; mrp: string }>();
+    const failSelectedMaster = async (code: string, message: string) => {
+      const payload = normalizedError(code, message);
+      await completeErpImportSession({ supabase: admin, sessionId: activeSessionId, status: 'failed', responseStatus: 400, result: payload, errorMessage: message, summary: { validated: 0, imported: 0, duplicates: 0, skipped: 0, invalid: rows.length } });
+      return apiJson(payload, { status: 400 });
+    };
+    if (masterIds.length) {
+      const { data: masterRows, error: masterError } = await admin
+        .from('unit_sku_master')
+        .select('id, sku_code, gtin, batch, expiry, mfd, mrp')
+        .eq('company_id', companyId)
+        .in('id', masterIds)
+        .is('deleted_at', null);
+
+      if (masterError) return apiJson(normalizedError('sku_master_unavailable', 'Unable to verify the selected SKU Master record.'), { status: 503 });
+      for (const source of masterRows || []) {
+        let skuCode = '';
+        let batch: string | null = null;
+        let expiry: string | null = null;
+        let mfd: string | null = null;
+        let mrp: string | null = null;
+        try {
+          skuCode = normalizeSkuCode(source.sku_code).toUpperCase();
+          batch = normalizeBatch(source.batch);
+          expiry = normalizeDateInput(source.expiry);
+          mfd = normalizeDateInput(source.mfd);
+          mrp = normalizeOptionalMrp(source.mrp == null ? null : String(source.mrp));
+        } catch {
+          return failSelectedMaster('incomplete_sku_master', `Selected SKU Master record ${source.sku_code || source.id} has invalid required SKU, batch, manufacturing date, expiry, or MRP metadata. Correct the SKU Master record before importing.`);
+        }
+        const gtinValidation = source.gtin ? validateGTIN(String(source.gtin).trim()) : null;
+        if (!skuCode || !batch || !expiry || !mfd || !mrp || !gtinValidation?.valid || !gtinValidation.normalized) {
+          return failSelectedMaster('incomplete_sku_master', `Selected SKU Master record ${source.sku_code || source.id} is missing or has invalid required SKU, GTIN, batch, manufacturing date, expiry, or MRP metadata. Correct the SKU Master record before importing.`);
+        }
+        mastersById.set(String(source.id), {
+          id: String(source.id), sku_code: skuCode, gtin: gtinValidation.normalized,
+          batch, expiry, mfd, mrp,
+        });
+      }
+      if (masterIds.some((id) => !mastersById.has(id))) {
+        return failSelectedMaster('sku_master_not_found', 'Selected SKU Master record was not found in this company or is inactive. Refresh products and try again.');
+      }
+    }
 
     const auditIssues: Array<Record<string, any>> = [];
     const seenSerialKeys = new Set<string>();
@@ -159,13 +246,20 @@ export async function POST(req: Request) {
       const rowNum = idx + 1;
 
       try {
-        const skuCode = String(row.sku_code || row.SKU_CODE || '').trim().toUpperCase();
-        const batch = String(row.batch || row.BATCH || row.batch_number || '').trim();
-        const expiryDate = String(row.expiry_date || row.EXPIRY_DATE || row.exp || '').trim();
+        const requestedMasterId = firstNonBlank(row, ['unit_sku_master_id', 'unitSkuMasterId']);
+        const master = requestedMasterId ? mastersById.get(requestedMasterId) : undefined;
+        const conflict = master ? metadataConflict(row, master) : null;
+        if (conflict) throw new Error(conflict);
+
+        const skuCode = master?.sku_code || firstNonBlank(row, ['sku_code', 'SKU_CODE']).toUpperCase();
+        const batch = master?.batch || firstNonBlank(row, ['batch', 'BATCH', 'batch_number']);
+        const expiryDate = master?.expiry || firstNonBlank(row, ['expiry_date', 'EXPIRY_DATE', 'expiry', 'EXPIRY', 'exp']);
         const serialNumber = String(row.serial_number || row.SERIAL_NUMBER || row.serial || '').trim();
-        const gtin = String(row.gtin || row.GTIN || '').trim() || null;
-        const mrp = row.mrp || row.MRP ? String(row.mrp || row.MRP).trim() : null;
-        const mfd = row.mfd || row.MFD || row.mfg_date ? String(row.mfd || row.MFD || row.mfg_date).trim() : null;
+        const gtin = master?.gtin || firstNonBlank(row, ['gtin', 'GTIN']) || null;
+        const rawMrp = master?.mrp || firstNonBlank(row, ['mrp', 'MRP']);
+        const mrp = rawMrp ? normalizeOptionalMrp(rawMrp) : null;
+        const rawMfd = master?.mfd || firstNonBlank(row, ['mfd', 'MFD', 'mfg_date', 'manufacturing_date', 'MANUFACTURING_DATE']);
+        const mfd = rawMfd ? normalizeDateInput(rawMfd) : null;
 
         if (!skuCode) {
           results.errors.push({ row: rowNum, error: 'SKU Code is required' });
@@ -184,6 +278,20 @@ export async function POST(req: Request) {
         if (!expiryDate) {
           results.errors.push({ row: rowNum, error: 'Expiry Date is required' });
           auditIssues.push({ row: rowNum, category: 'invalid', reason: 'Expiry Date is required', sku_code: skuCode, batch });
+          results.invalid++;
+          continue;
+        }
+
+        if (!mrp) {
+          results.errors.push({ row: rowNum, error: 'MRP is required. Provide it or select a complete SKU Master record.' });
+          auditIssues.push({ row: rowNum, category: 'invalid', reason: 'MRP is required', sku_code: skuCode, batch });
+          results.invalid++;
+          continue;
+        }
+
+        if (!mfd) {
+          results.errors.push({ row: rowNum, error: 'Manufacturing date is required. Provide it or select a complete SKU Master record.' });
+          auditIssues.push({ row: rowNum, category: 'invalid', reason: 'Manufacturing date is required', sku_code: skuCode, batch });
           results.invalid++;
           continue;
         }
@@ -280,17 +388,7 @@ export async function POST(req: Request) {
           normalizedExpiry = `20${yy}-${mm}-${dd}`;
         }
 
-        let normalizedMfd: string | null = null;
-        if (mfd) {
-          if (/^\d{6}$/.test(mfd)) {
-            const yy = mfd.slice(0, 2);
-            const mm = mfd.slice(2, 4);
-            const dd = mfd.slice(4, 6);
-            normalizedMfd = `20${yy}-${mm}-${dd}`;
-          } else {
-            normalizedMfd = mfd;
-          }
-        }
+        const normalizedMfd = mfd;
 
         let payload: string;
         try {
@@ -315,7 +413,7 @@ export async function POST(req: Request) {
           continue;
         }
 
-        const unitSkuMasterId = await resolveExactUnitSkuMasterId({
+        const unitSkuMasterId = master?.id || await resolveExactUnitSkuMasterId({
           supabase: admin,
           companyId,
           skuCode,
@@ -331,7 +429,7 @@ export async function POST(req: Request) {
           unit_sku_master_id: unitSkuMasterId,
           gtin: finalGtin,
           batch,
-          mfd: normalizedMfd || new Date().toISOString().split('T')[0],
+          mfd: normalizedMfd,
           expiry: normalizedExpiry,
           mrp,
           serial: serialNumber,
@@ -494,10 +592,7 @@ export async function POST(req: Request) {
   } catch (err: any) {
     const admin = getSupabaseAdmin();
     if (err instanceof ErpImportIdempotencyError) {
-      return apiJson(
-        { error: err.message, code: 'idempotency_conflict' },
-        { status: 409 }
-      );
+      return apiJson(normalizedError('idempotency_conflict', err.message), { status: 409 });
     }
 
     if (sessionId && companyIdForSession && userIdForSession) {
