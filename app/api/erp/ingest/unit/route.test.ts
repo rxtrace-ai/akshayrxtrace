@@ -121,10 +121,10 @@ function serialRows(count = 5, extra: Record<string, unknown> = {}, includeMaste
   }));
 }
 
-async function post(rows: any[], key = 'request-1') {
+async function post(rows: any[], key = 'request-1', options: Record<string, unknown> = {}) {
   const { POST } = await import('./route');
   return (await POST(new Request('http://localhost/api/erp/ingest/unit', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify({ rows, plant_id: 'plant-1', production_line_id: 'line-1' }),
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify({ rows, plant_id: 'plant-1', production_line_id: 'line-1', ...options }),
   })))!;
 }
 
@@ -154,6 +154,7 @@ describe('POST /api/erp/ingest/unit', () => {
     expect(body.results).toMatchObject({ total: 5, imported: 5, invalid: 0, duplicates: 0 });
     expect(state.masterLookupCompanies).toEqual(['company-1']);
     expect(state.insertedRows.map((row) => row.serial)).toEqual(['TT-1', 'TT-2', 'TT-3', 'TT-4', 'TT-5']);
+    expect(state.insertedRows.map((row) => row.payload)).toEqual(['TT-1', 'TT-2', 'TT-3', 'TT-4', 'TT-5'].map((serial) => `0109506000134352112501021727010210LOT-1\u001d21${serial}`));
     expect(state.insertedRows.every((row) => row.mrp === '12.50' && row.mfd === '2025-01-02' && row.expiry === '2027-01-02')).toBe(true);
     expect(state.insertedRows.every((row) => row.unit_sku_master_id === 'master-1' && row.gtin === '09506000134352' && row.batch === 'LOT-1')).toBe(true);
     expect(state.generationBatches).toHaveLength(1);
@@ -235,6 +236,17 @@ describe('POST /api/erp/ingest/unit', () => {
     expect(response.status).toBe(200);
     expect(body.results.imported).toBe(1);
     expect(state.insertedRows[0]).toMatchObject({ sku_id: null, unit_sku_master_id: 'master-1', mrp: '12.50', mfd: '2025-01-02', import_session_id: 'session-1', generation_batch_id: 'generation-1' });
+  });
+
+  it('preserves an externally supplied complete GS1 payload byte for byte after adapter validation', async () => {
+    const suppliedPayload = '0109506000134352112501021727010210LOT-1\u001d21TT-1';
+    const response = await post(serialRows(1, { payload: suppliedPayload }), 'external-payload');
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.results.imported).toBe(1);
+    expect(state.insertedRows[0].serial).toBe('TT-1');
+    expect(state.insertedRows[0].payload).toBe(suppliedPayload);
+    expect(state.insertedRows[0].gs1_payload).toBe(suppliedPayload);
   });
 
   it('replays completed sessions for the same request ID without a second quota charge', async () => {

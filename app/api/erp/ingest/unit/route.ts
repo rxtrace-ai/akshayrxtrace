@@ -3,7 +3,8 @@ import { apiJson } from '@/lib/api/response';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { canUseLine, hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
 import { writeAuditLog } from '@/lib/audit';
-import { generateCanonicalGS1 } from '@/lib/gs1Canonical';
+import { buildProfileAwareUnitGs1, unitCodeProfileForKey, validateUnitCodeProfile } from '@/lib/gs1/unitProfile';
+import { getSerialPayloadAdapter } from '@/lib/integrations/serialPayloadAdapters';
 import { validateGTIN } from '@/lib/gs1/gtin';
 import { enforceEntitlement, refundEntitlement } from '@/lib/entitlement/enforce';
 import { UsageType } from '@/lib/entitlement/usageTypes';
@@ -154,7 +155,33 @@ export async function POST(req: Request) {
     const rows = Array.isArray(body.rows) ? body.rows : [];
     const plantId = typeof body.plant_id === 'string' ? body.plant_id.trim() : '';
     const productionLineId = typeof body.production_line_id === 'string' ? body.production_line_id.trim() : '';
+    const profileKey = typeof body.compliance_profile === 'string' ? body.compliance_profile.trim() : 'universal-gs1';
+    const countryCode = typeof body.country_code === 'string' ? body.country_code.trim().toUpperCase() : '';
+    const providerKey = typeof body.provider_key === 'string' ? body.provider_key.trim().toLowerCase() : 'csv';
     results.total = rows.length;
+
+    if (!['universal-gs1', 'kenya-configurable-v1'].includes(profileKey)) {
+      return apiJson(normalizedError('unsupported_code_profile', `Unit code profile ${profileKey} is not supported by an installed adapter.`), { status: 400 });
+    }
+    if (!['csv', 'trusttags'].includes(providerKey)) {
+      return apiJson(normalizedError('unsupported_provider', `Provider ${providerKey} has no configured serial payload adapter.`), { status: 400 });
+    }
+    if (profileKey === 'kenya-configurable-v1' && countryCode && countryCode !== 'KE') {
+      return apiJson(normalizedError('unsupported_country_profile', 'Kenya configurable profile must use country code KE.'), { status: 400 });
+    }
+
+    let codeProfile: ReturnType<typeof unitCodeProfileForKey>;
+    if (profileKey === 'kenya-configurable-v1') {
+      const { data: storedProfile, error: profileError } = await admin.from('company_compliance_profiles')
+        .select('config,enabled').eq('company_id', companyId).eq('country_code', 'KE').eq('profile_key', 'kenya-configurable-v1').maybeSingle();
+      if (profileError) return apiJson(normalizedError('profile_unavailable', 'Unable to load the configured Kenya country profile.'), { status: 503 });
+      if (!storedProfile || storedProfile.enabled === false) {
+        return apiJson(normalizedError('profile_not_configured', 'The Kenya country profile is not configured and enabled for this company.'), { status: 400 });
+      }
+      codeProfile = unitCodeProfileForKey(profileKey, { ...(storedProfile.config || {}), active: storedProfile.enabled !== false });
+    } else {
+      codeProfile = unitCodeProfileForKey(profileKey);
+    }
 
     if (rows.length === 0) {
       return apiJson(
@@ -189,7 +216,7 @@ export async function POST(req: Request) {
       actor: userId,
       importType: 'unit',
       idempotencyKey: requestId,
-      requestHash: computeErpImportRequestHash([rows, plantId, productionLineId]),
+      requestHash: computeErpImportRequestHash([rows, plantId, productionLineId, profileKey, countryCode, providerKey]),
       totalRows: rows.length,
     });
 
@@ -257,6 +284,7 @@ export async function POST(req: Request) {
     const auditIssues: Array<Record<string, any>> = [];
     const seenSerialKeys = new Set<string>();
     const validRows: UnitInsertRow[] = [];
+    const providerValidationStatuses = new Set<string>();
     const duplicateSerials: string[] = [];
     const acceptedLabelReferences: Array<{ id: string; serial: string; gtin: string; generation_batch_id: string; unit_sku_master_id: string; row: number }> = [];
     const validRowNumbers = new Map<string, number>();
@@ -414,13 +442,25 @@ export async function POST(req: Request) {
         const normalizedMfd = mfd;
 
         let payload: string;
+        const payloadFields = {
+          gtin: finalGtin, expiry: normalizedExpiry, batch, serial: serialNumber,
+          mfd: normalizedMfd,
+          productRegistration: typeof body.product_registration === 'string' ? body.product_registration.trim() : null,
+        };
         try {
-          payload = generateCanonicalGS1({
-            gtin: finalGtin,
-            expiry: normalizedExpiry,
-            batch,
-            serial: serialNumber,
-          });
+          const profileErrors = validateUnitCodeProfile(codeProfile, payloadFields);
+          if (profileErrors.length) throw new Error(profileErrors.join('; '));
+          const suppliedPayload = firstNonBlank(row, ['payload', 'gs1_payload', 'GS1_PAYLOAD']);
+          if (suppliedPayload) {
+            const adapter = getSerialPayloadAdapter(providerKey);
+            if (!adapter) throw new Error(`Provider ${providerKey} has no configured payload validator.`);
+            const validation = adapter.validate(suppliedPayload, payloadFields);
+            if (!validation.valid) throw new Error(validation.message || 'Supplied complete payload failed adapter validation.');
+            providerValidationStatuses.add(validation.provider_status);
+            payload = suppliedPayload;
+          } else {
+            payload = buildProfileAwareUnitGs1(codeProfile, payloadFields);
+          }
         } catch (e: any) {
           results.errors.push({ row: rowNum, error: `Payload generation failed: ${e.message}` });
           auditIssues.push({
@@ -641,6 +681,13 @@ export async function POST(req: Request) {
         ...duplicateSerials.map((serial) => ({ row: rows.findIndex((row: any) => String(row.serial_number || row.SERIAL_NUMBER || row.serial || '').trim() === serial) + 1, serial, status: 'duplicate', reason: 'Serial already exists for this company' })),
         ...auditIssues.map((issue) => ({ row: issue.row, serial: issue.serial_number || '', status: issue.category === 'duplicate' ? 'duplicate' : 'rejected', reason: issue.reason })),
       ],
+      code_profile: profileKey,
+      country_code: profileKey === 'kenya-configurable-v1' ? 'KE' : null,
+      provider: {
+        key: providerKey,
+        status: providerKey === 'trusttags' ? 'provider_unverified' : 'provider_independent_csv',
+        payload_validation_status: [...providerValidationStatuses][0] || 'generated_by_rxtrace',
+      },
     };
 
     await completeErpImportSession({
@@ -670,6 +717,9 @@ export async function POST(req: Request) {
           imported_by_user_id: userId,
           imported_at: new Date().toISOString(),
           erp_import_session_id: sessionId,
+          code_profile: profileKey,
+          country_code: profileKey === 'kenya-configurable-v1' ? 'KE' : null,
+          provider_key: providerKey,
           validation_result: {
             total: results.total,
             imported: results.imported,

@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import Papa from 'papaparse';
 import Link from 'next/link';
 import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
 import { UnitGenerationRecovery } from '@/components/codeGeneration/UnitGenerationRecovery';
@@ -20,6 +19,7 @@ import { exportLabels as exportLabelsUtil, LabelData } from '@/lib/labelExporter
 import { LABEL_CODE_TYPE_OPTIONS, normalizeLabelCodeType, type LabelCodeType } from '@/lib/labelCodeType';
 import { serializeUnitCodesCsv } from '@/lib/serialization/csv';
 import { validateGTIN } from '@/lib/gs1/gtin';
+import { formatUnitLabelDetails } from '@/lib/printCenter/unitLabelDetails';
 
 type UnitSkuMaster = {
   id: string;
@@ -27,8 +27,8 @@ type UnitSkuMaster = {
   sku_name?: string;
   gtin: string | null;
   batch: string;
-  expiry: string;
   mfd: string | null;
+  expiry: string;
   mrp: string | null;
   created_at: string;
 };
@@ -42,7 +42,9 @@ type GeneratedUnit = {
   skuCode: string;
   gtin: string | null;
   batch: string;
+  mfd: string | null;
   expiry: string;
+  mrp: string | null;
   generationBatchId: string;
 };
 
@@ -72,12 +74,14 @@ function toLabelData(items: GeneratedUnit[]): LabelData[] {
     id: item.id,
     payload: item.payload,
     codeType: item.codeType,
-    displayText: `${item.skuCode} | Batch: ${item.batch} | Serial: ${item.serial}`,
+    displayText: formatUnitLabelDetails({ product: item.skuCode, gtin: item.gtin, batch: item.batch, mfd: item.mfd, expiry: item.expiry, mrp: item.mrp, serial: item.serial }),
     metadata: {
       skuCode: item.skuCode,
       gtin: item.gtin,
       batch: item.batch,
+      mfd: item.mfd,
       expiry: item.expiry,
+      mrp: item.mrp,
     },
   }));
 }
@@ -123,7 +127,6 @@ export default function UnitCodeGenerationPage() {
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
-  const [importStatus, setImportStatus] = useState('');
 
   useEffect(() => {
     const saved = readUnitGenerationAttempt(window.localStorage);
@@ -311,7 +314,9 @@ export default function UnitCodeGenerationPage() {
           skuCode: selected?.sku_code || '',
           gtin: selected?.gtin || null,
           batch: selected?.batch || '',
+          mfd: selected?.mfd || '',
           expiry: selected?.expiry || '',
+          mrp: selected?.mrp || null,
           generationBatchId: String(out?.data?.generation_batch_id || out?.generation_batch_id || ''),
         };
       });
@@ -377,31 +382,12 @@ export default function UnitCodeGenerationPage() {
     ? `/dashboard/operations/print-center?sku_code=${encodeURIComponent(latestGenerated.skuCode)}&batch=${encodeURIComponent(latestGenerated.batch)}&level=unit&quantity=${latestBatchUnits.length}&generation_batch_id=${encodeURIComponent(latestGenerated.generationBatchId)}`
     : '/dashboard/operations/print-center';
 
-  async function handleExternalImport(file: File) {
-    setImportStatus('Validating external serial file…');
-    Papa.parse<Record<string, string>>(file, {
-      header: true, skipEmptyLines: true,
-      complete: async ({ data, errors, meta }) => {
-        if (errors.length || !meta.fields?.length) { setImportStatus(errors[0]?.message || 'CSV header row is required.'); return; }
-        const required = ['sku_code', 'gtin', 'batch', 'expiry_date', 'serial_number'];
-        const present = new Set(meta.fields.map((field) => field.trim().toLowerCase()));
-        if (required.some((field) => !present.has(field))) { setImportStatus(`Required CSV columns: ${required.join(', ')}`); return; }
-        try {
-          const res = await fetch('/api/erp/ingest/unit', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': createIdempotencyKey() }, body: JSON.stringify({ rows: data }) });
-          const result = await res.json();
-          if (!res.ok) throw new Error(result?.error || result?.message || 'External serial import failed');
-          setImportStatus(`Imported ${result.imported ?? 0}; duplicates ${result.duplicates ?? 0}; invalid ${result.invalid ?? 0}. ERP ingestion mode and quota rules apply.`);
-        } catch (error) { setImportStatus(error instanceof Error ? error.message : 'External serial import failed'); }
-      },
-    });
-  }
-
   return (
     <div className="space-y-6">
       <div className="flex items-start justify-between gap-3">
         <div><h1 className="text-3xl font-semibold text-gray-900 mb-1.5">Unit Code Generation</h1>
         <p className="text-sm text-gray-600">Select a SKU Master record, enter quantity, choose QR or DataMatrix, and generate unique serialized Unit codes.</p>
-        </div><Button variant="outline" asChild><Link href="/dashboard/code-generation/unit/receive">Receive from TrustTags</Link></Button>
+        </div><Button variant="outline" asChild><Link href="/dashboard/code-generation/unit/receive">Receive external serials</Link></Button>
       </div>
 
       <Alert className="bg-blue-50 border-blue-200">
@@ -559,13 +545,6 @@ export default function UnitCodeGenerationPage() {
               >
                 {generating ? 'Generating...' : 'Generate Unit Codes'}
               </Button>
-            </CardContent>
-          </Card>
-          <Card className="border-gray-200">
-            <CardHeader><CardTitle className="text-lg font-semibold">External serial import</CardTitle><CardDescription>CSV imports use the existing ERP ingestion path and its current entitlement, audit, duplicate and company checks.</CardDescription></CardHeader>
-            <CardContent className="space-y-3"><Input type="file" accept=".csv,text/csv" onChange={(event) => { const file = event.target.files?.[0]; if (file) void handleExternalImport(file); }} />
-              <p className="text-xs text-gray-600">Required headers: sku_code, gtin, batch, expiry_date, serial_number. Unit ingestion must be enabled in ERP settings.</p>
-              {importStatus && <p className="text-sm" role="status">{importStatus}</p>}
             </CardContent>
           </Card>
         </div>

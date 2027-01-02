@@ -11,6 +11,7 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { exportLabels, renderRawLabels, type LabelData } from '@/lib/labelExporter';
 import { createIdempotencyKey } from '@/lib/http/idempotencyKey';
+import { formatUnitLabelDetails } from '@/lib/printCenter/unitLabelDetails';
 
 type OutputFormat = 'PDF' | 'PNG' | 'JPG' | 'ZPL' | 'EPL' | 'CSV' | 'TXT';
 
@@ -26,8 +27,8 @@ export default function ImportedLabelsPage() {
   const [message, setMessage] = useState('');
   const labels: LabelData[] = useMemo(() => items.map((item) => ({
     id: String(item.id), payload: String(item.payload || ''), codeType: 'DATAMATRIX',
-    displayText: `${item.sku_code || 'Imported product'}\nGTIN ${item.gtin || ''}\nBatch ${item.batch || ''}  Expiry ${item.expiry || ''}\nSerial ${item.serial}`,
-    metadata: { packagingLevel: 'unit', product: item.sku_code || 'Imported product', gtin: item.gtin || '', batch: item.batch || '', expiry: item.expiry || '', packageQuantity: 1, serial: item.serial },
+    displayText: formatUnitLabelDetails({ product: item.sku_code || 'Imported product', gtin: item.gtin, batch: item.batch, mfd: item.mfd, expiry: item.expiry, mrp: item.mrp, serial: item.serial }),
+    metadata: { packagingLevel: 'unit', product: item.sku_code || 'Imported product', gtin: item.gtin || '', batch: item.batch || '', mfd: item.mfd || '', expiry: item.expiry || '', mrp: item.mrp ?? '', packageQuantity: 1, serial: item.serial },
   })), [items]);
 
   useEffect(() => {
@@ -98,8 +99,8 @@ export default function ImportedLabelsPage() {
             <Button variant="outline" disabled={busy || !items.length || !canPrint} onClick={() => void exportCurrent(false)}>Download Labels</Button>
           </div>
           <div className="max-h-[32rem] overflow-auto rounded-md border">
-            <table className="w-full text-left text-sm"><thead className="sticky top-0 bg-white"><tr className="border-b"><th className="p-2">SKU</th><th className="p-2">Batch</th><th className="p-2">Original serial</th><th className="p-2">Saved payload</th></tr></thead>
-              <tbody>{items.map((item) => <tr key={item.id} className="border-b align-top"><td className="p-2">{item.sku_code || '—'}</td><td className="p-2">{item.batch || '—'}</td><td className="p-2 font-mono">{item.serial}</td><td className="max-w-md break-all p-2 font-mono text-xs">{item.payload}</td></tr>)}</tbody>
+            <table className="w-full text-left text-sm"><thead className="sticky top-0 bg-white"><tr className="border-b"><th className="p-2">SKU</th><th className="p-2">Batch</th><th className="p-2">MFD</th><th className="p-2">Expiry</th><th className="p-2">MRP</th><th className="p-2">Original serial</th><th className="p-2">Saved payload</th></tr></thead>
+              <tbody>{items.map((item) => <tr key={item.id} className="border-b align-top"><td className="p-2">{item.sku_code || '—'}</td><td className="p-2">{item.batch || '—'}</td><td className="p-2">{item.mfd || '—'}</td><td className="p-2">{item.expiry || '—'}</td><td className="p-2">{item.mrp ?? '—'}</td><td className="p-2 font-mono">{item.serial}</td><td className="max-w-md break-all p-2 font-mono text-xs">{item.payload}</td></tr>)}</tbody>
             </table>
             {!items.length && <p className="p-4 text-sm text-muted-foreground">No accepted labels are available. A verified legacy import must first be linked to a plant and line.</p>}
           </div>

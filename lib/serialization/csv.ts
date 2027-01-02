@@ -1,5 +1,11 @@
 export type CsvSerialRow = { skuCode: string; gtin: string | null; batch: string; mfd?: string | null; expiry: string; serial: string; payload: string };
 
+export const EXTERNAL_SERIAL_IMPORT_COLUMNS = ['serial_number', 'sku_code', 'gtin', 'batch', 'payload'] as const;
+
+export function serializeExternalSerialImportTemplate(): string {
+  return EXTERNAL_SERIAL_IMPORT_COLUMNS.join(',');
+}
+
 function csvCell(value: unknown): string {
   const text = value === null || value === undefined ? '' : String(value);
   return `"${text.replace(/"/g, '""')}"`;

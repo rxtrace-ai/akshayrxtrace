@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   isDuplicate: true,
   unitFound: true,
   unitExpiry: "",
+  unitOverrides: {} as Record<string, unknown>,
   rateLimitAllowed: true,
   logResult: { ok: true } as { ok: boolean; errorCode?: string; message?: string },
   logCalls: [] as any[],
@@ -21,7 +22,7 @@ vi.mock("@/lib/supabase/admin", () => ({
       order: () => query,
       limit: () => query,
       then: (resolve: any) => resolve({
-        data: state.unitFound ? [{ id: "unit-1", company_id: "company-1", serial: "SERIAL-1", gtin: null, batch: null, payload: null, gs1_payload: null, code_mode: "PIC", created_at: "2026-01-01", expiry: state.unitExpiry }] : [],
+        data: state.unitFound ? [{ id: "unit-1", company_id: "company-1", serial: "SERIAL-1", gtin: null, batch: null, mfd: null, mrp: null, payload: null, gs1_payload: null, code_mode: "PIC", created_at: "2026-01-01", expiry: state.unitExpiry, ...state.unitOverrides }] : [],
         error: null,
       }),
     };
@@ -66,6 +67,7 @@ describe("POST /api/verify scan-log behavior", () => {
     state.isDuplicate = true;
     state.unitFound = true;
     state.unitExpiry = "";
+    state.unitOverrides = {};
     state.rateLimitAllowed = true;
     state.logResult = { ok: true };
     state.logCalls = [];
@@ -109,6 +111,38 @@ describe("POST /api/verify scan-log behavior", () => {
       endpoint: "verify",
       parsed: { serial: "SERIAL-1", mode: "PIC" },
     });
+  });
+
+  it("returns stored MFD and MRP for a Universal GS1 label without encoding MRP", async () => {
+    const savedPayload = "0109506000134352112501021727010210LOT-1\u001d21TT-1";
+    state.isDuplicate = false;
+    state.unitOverrides = {
+      serial: "TT-1",
+      gtin: "09506000134352",
+      batch: "LOT-1",
+      mfd: "2025-01-02",
+      expiry: "2027-01-02",
+      mrp: "12.50",
+      payload: savedPayload,
+      gs1_payload: savedPayload,
+      code_mode: "GS1",
+    };
+
+    const { POST } = await import("@/app/api/verify/route");
+    const response = await POST(request({ raw: savedPayload }));
+    const payload = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(payload.product).toMatchObject({
+      gtin: "09506000134352",
+      serial: "TT-1",
+      batch: "LOT-1",
+      mfd: "2025-01-02",
+      expiry: "2027-01-02",
+      mrp: "12.50",
+    });
+    expect(savedPayload).toBe("0109506000134352112501021727010210LOT-1\u001d21TT-1");
+    expect(savedPayload).not.toContain("12.50");
   });
 
   it("retries a failed log write on the next idempotent request", async () => {

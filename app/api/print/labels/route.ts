@@ -63,7 +63,7 @@ export async function GET(req: Request) {
     const skuByMaster = new Map((masters || []).map((item: any) => [String(item.id), String(item.sku_code)]));
     const generationById = new Map(batches.map((item) => [String(item.id), item]));
     const items = printable.map((item) => ({
-      id: String(item.label_unit_id), serial: String(item.serial), payload: String(item.payload), gtin: String(item.gtin), batch: String(item.batch), expiry: String(item.expiry),
+      id: String(item.label_unit_id), serial: String(item.serial), payload: String(item.payload), gtin: String(item.gtin), batch: String(item.batch), mfd: item.mfd, expiry: String(item.expiry), mrp: item.mrp,
       generation_batch_id: String(item.generation_batch_id), unit_sku_master_id: String(item.unit_sku_master_id),
       plant_id: item.plant_id, production_line_id: item.production_line_id,
       sku_code: skuByMaster.get(String(item.unit_sku_master_id)) || generationById.get(String(item.generation_batch_id))?.sku_code_snapshot || '',
@@ -100,7 +100,7 @@ export async function GET(req: Request) {
     if (generationBatchId && !ids.length) return NextResponse.json({ error: 'Generated batch does not match the selected SKU, batch, and packaging level' }, { status: 400 });
     if (!ids.length) return NextResponse.json({ error: `No printable ${level} labels exist for this SKU and batch`, available_quantity: 0 }, { status: 404 });
     const table = level === 'unit' ? 'labels_units' : level === 'box' ? 'boxes' : `${level}s`;
-    const columns = level === 'unit' ? 'id,serial,payload,gtin,batch,expiry,generation_batch_id' : 'id,sscc,sscc_with_ai,generation_batch_id';
+    const columns = level === 'unit' ? 'id,serial,payload,gtin,batch,mfd,expiry,mrp,generation_batch_id' : 'id,sscc,sscc_with_ai,generation_batch_id';
     const allItems: any[] = [];
     for (let start = 0; start < ids.length; start += 500) {
       const chunk = ids.slice(start, start + 500);
@@ -143,7 +143,7 @@ export async function GET(req: Request) {
     if (!generationBatch) return NextResponse.json({ error: 'Generated batch not found in this company' }, { status: 404 });
     if (!await canAccessBatch(generationBatch)) return NextResponse.json({ error: 'You do not have access to this print batch.' }, { status: 403 });
     const table = level === 'unit' ? 'labels_units' : level === 'box' ? 'boxes' : `${level}s`;
-    const columns = level === 'unit' ? 'id,serial,payload,gtin,batch,expiry,generation_batch_id' : 'id,sscc,sscc_with_ai,generation_batch_id';
+    const columns = level === 'unit' ? 'id,serial,payload,gtin,batch,mfd,expiry,mrp,generation_batch_id' : 'id,sscc,sscc_with_ai,generation_batch_id';
     const items: any[] = [];
     for (let from = 0; ; from += 1000) {
       const { data, error } = await getSupabaseAdmin().from(table).select(columns).eq('company_id', context.companyId).eq('generation_batch_id', generationBatchId).order('id').range(from, from + 999);
@@ -185,7 +185,7 @@ export async function GET(req: Request) {
     const {data:generation}=record.generation_batch_id ? await admin.from('code_generation_batches').select('sku_code_snapshot,product_batch_snapshot,gtin_snapshot').eq('company_id',context.companyId).eq('id',record.generation_batch_id).maybeSingle() : {data:null};
     return NextResponse.json({ item:{ id:record.id, serial:record.sscc, payload:record.sscc_with_ai || `(00)${record.sscc}`, sku_code:generation?.sku_code_snapshot || null, gtin:record.meta?.gtin || generation?.gtin_snapshot || null, batch:record.meta?.batch || generation?.product_batch_snapshot || null, expiry:record.meta?.expiry || null, packaging_quantity:Number(record.meta?.quantity || 0), generation_batch_id:record.generation_batch_id, packaging_level:level, code_type:'GS1_128' } });
   }
-  const { data: label, error } = await admin.from('labels_units').select('id,serial,payload,gtin,batch,expiry,generation_batch_id').eq('company_id', context.companyId).eq('serial', serial).maybeSingle();
+  const { data: label, error } = await admin.from('labels_units').select('id,serial,payload,gtin,batch,mfd,expiry,mrp,generation_batch_id').eq('company_id', context.companyId).eq('serial', serial).maybeSingle();
   if (error) return NextResponse.json({ error: 'Unable to load label' }, { status: 500 });
   if (!label) return NextResponse.json({ error: 'Unit serial not found in this company' }, { status: 404 });
   if (label.generation_batch_id) {

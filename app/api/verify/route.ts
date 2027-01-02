@@ -47,6 +47,9 @@ type UnitCandidate = {
   serial: string;
   gtin: string | null;
   batch: string | null;
+  mfd?: string | null;
+  expiry?: string | null;
+  mrp?: string | number | null;
   payload: string | null;
   gs1_payload: string | null;
   code_mode: "GS1" | "PIC" | null;
@@ -154,7 +157,7 @@ export async function POST(req: Request) {
     if (parsedAny.mode !== "INVALID" && serial) {
       let unitQuery = supabase
         .from("labels_units")
-        .select("id, company_id, serial, gtin, batch, payload, gs1_payload, code_mode, created_at")
+        .select("id, company_id, serial, gtin, batch, mfd, expiry, mrp, payload, gs1_payload, code_mode, created_at")
         .eq("serial", serial)
         .order("created_at", { ascending: true })
         .limit(authCompanyId ? 10 : 30);
@@ -444,7 +447,9 @@ export async function POST(req: Request) {
         gtin: gtin || undefined,
         serial,
         batch: batch || undefined,
+        mfd: matchedUnit.mfd || undefined,
         expiry: expiry.isoDate,
+        mrp: matchedUnit.mrp ?? undefined,
       },
       parsed:
         parsedAny.mode === "GS1"
