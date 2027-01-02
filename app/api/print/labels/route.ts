@@ -10,12 +10,77 @@ export async function GET(req: Request) {
   const role = normalizeEnterpriseRole(context.seatRole, context.isOwner);
   const canAccessBatch = async (batch: { plant_id?: string | null; production_line_id?: string | null }) => role === 'company_admin' || Boolean(batch.plant_id && batch.production_line_id && await canUseLine(context, batch.plant_id, batch.production_line_id));
   const url = new URL(req.url);
+  const importSessionId = url.searchParams.get('import_session_id')?.trim();
   const serial = url.searchParams.get('serial')?.trim();
   const generationBatchId = url.searchParams.get('generation_batch_id')?.trim();
   const skuCode = url.searchParams.get('sku_code')?.trim().toUpperCase();
   const productBatch = url.searchParams.get('batch')?.trim();
   const level = url.searchParams.get('level') || 'unit';
   const requestedQuantity = Number(url.searchParams.get('quantity'));
+  if (importSessionId) {
+    if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(importSessionId)) return NextResponse.json({ error: 'A valid ERP import session ID is required' }, { status: 400 });
+    const admin = getSupabaseAdmin();
+    const { data: session, error: sessionError } = await admin.from('erp_import_sessions').select('id,import_type,status,archived_at').eq('company_id', context.companyId).eq('id', importSessionId).maybeSingle();
+    if (sessionError) return NextResponse.json({ error: 'Unable to verify imported label access' }, { status: 500 });
+    if (!session || session.import_type !== 'unit' || session.status !== 'completed') return NextResponse.json({ error: 'Completed imported labels were not found in this company' }, { status: 404 });
+    const saved: any[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await admin.from('erp_import_session_labels')
+        .select('label_unit_id,generation_batch_id,unit_sku_master_id,plant_id,production_line_id,gtin,batch,mfd,expiry,mrp,serial,payload')
+        .eq('company_id', context.companyId).eq('import_session_id', importSessionId).order('label_unit_id').range(from, from + 999);
+      if (error) return NextResponse.json({ error: 'Unable to load exact imported label references' }, { status: 500 });
+      saved.push(...(data || []));
+      if (!data || data.length < 1000) break;
+    }
+    if (!saved.length) return NextResponse.json({ error: 'Link this verified legacy import to an authorized plant and line before printing its original labels' }, { status: 409 });
+    const generationIds = [...new Set(saved.map((item) => String(item.generation_batch_id)))];
+    const batches: any[] = [];
+    for (let start = 0; start < generationIds.length; start += 500) {
+      const chunk = generationIds.slice(start, start + 500);
+      const { data, error } = await admin.from('code_generation_batches').select('id,plant_id,production_line_id,sku_code_snapshot,product_batch_snapshot')
+        .eq('company_id', context.companyId).in('id', chunk);
+      if (error) return NextResponse.json({ error: 'Unable to verify imported label scope' }, { status: 500 });
+      batches.push(...(data || []));
+    }
+    if (batches.length !== generationIds.length) return NextResponse.json({ error: 'One or more saved label batches are unavailable in this company' }, { status: 404 });
+    for (const batch of batches) if (!await canAccessBatch(batch)) return NextResponse.json({ error: 'You do not have access to one or more imported label plant or line scopes' }, { status: 403 });
+    const dispositions: any[] = [];
+    const unitIds = saved.map((item) => String(item.label_unit_id));
+    for (let start = 0; start < unitIds.length; start += 500) {
+      const chunk = unitIds.slice(start, start + 500);
+      const { data, error } = await admin.from('label_dispositions').select('label_unit_id,disposition,created_at')
+        .eq('company_id', context.companyId).in('label_unit_id', chunk).order('created_at', { ascending: false });
+      if (error) return NextResponse.json({ error: 'Unable to verify accepted imported labels' }, { status: 500 });
+      dispositions.push(...(data || []));
+    }
+    const printable = filterAcceptedUnitLabels(saved.map((item) => ({ ...item, id: String(item.label_unit_id), serial: String(item.serial), payload: String(item.payload) })), dispositions);
+    if (!printable.length) return NextResponse.json({ error: 'No accepted imported labels remain available to print', available_quantity: 0 }, { status: 404 });
+    const invalidLabel = printable.find((item) => !validateGeneratedLabel({ level: 'unit', payload: item.payload, serial: item.serial }).ok);
+    if (invalidLabel) return NextResponse.json({ error: 'One or more saved imported labels has an invalid GS1 payload and cannot be rendered' }, { status: 400 });
+    const masterIds = [...new Set(printable.map((item) => String(item.unit_sku_master_id)))];
+    const { data: masters, error: masterError } = await admin.from('unit_sku_master').select('id,sku_code').eq('company_id', context.companyId).in('id', masterIds);
+    if (masterError) return NextResponse.json({ error: 'Unable to load imported SKU details' }, { status: 500 });
+    const skuByMaster = new Map((masters || []).map((item: any) => [String(item.id), String(item.sku_code)]));
+    const generationById = new Map(batches.map((item) => [String(item.id), item]));
+    const items = printable.map((item) => ({
+      id: String(item.label_unit_id), serial: String(item.serial), payload: String(item.payload), gtin: String(item.gtin), batch: String(item.batch), expiry: String(item.expiry),
+      generation_batch_id: String(item.generation_batch_id), unit_sku_master_id: String(item.unit_sku_master_id),
+      plant_id: item.plant_id, production_line_id: item.production_line_id,
+      sku_code: skuByMaster.get(String(item.unit_sku_master_id)) || generationById.get(String(item.generation_batch_id))?.sku_code_snapshot || '',
+      code_type: 'DATAMATRIX', packaging_level: 'unit',
+    }));
+    const uniqueSkus = [...new Set(items.map((item) => item.sku_code))];
+    const uniqueBatches = [...new Set(items.map((item) => item.batch))];
+    return NextResponse.json({
+      items, available_quantity: items.length, quantity: items.length,
+      selection: {
+        import_session_id: importSessionId, generation_batch_ids: generationIds, packaging_level: 'unit',
+        sku_code: uniqueSkus.length === 1 ? uniqueSkus[0] : null, batch: uniqueBatches.length === 1 ? uniqueBatches[0] : null,
+        plant_id: items[0]?.plant_id || null, production_line_id: items[0]?.production_line_id || null,
+        can_print: hasPermission(context, 'print.execute'),
+      },
+    });
+  }
   if (skuCode || productBatch) {
     if (!skuCode || !productBatch) return NextResponse.json({ error: 'SKU and batch are both required' }, { status: 400 });
     if (!['unit', 'box', 'carton', 'pallet'].includes(level)) return NextResponse.json({ error: 'Invalid packaging level' }, { status: 400 });

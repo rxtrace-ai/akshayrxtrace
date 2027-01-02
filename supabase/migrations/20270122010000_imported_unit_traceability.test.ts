@@ -5,6 +5,7 @@ import { buildPrintBatchRows } from '@/lib/printCenter/batchRows';
 import { validateGeneratedLabel } from '@/lib/printCenter/selection';
 
 const company = '00000000-0000-4000-8000-000000000101';
+const otherCompany = '00000000-0000-4000-8000-000000000112';
 const plant = '00000000-0000-4000-8000-000000000102';
 const line = '00000000-0000-4000-8000-000000000103';
 const session = '00000000-0000-4000-8000-000000000104';
@@ -13,6 +14,8 @@ const master = '00000000-0000-4000-8000-000000000106';
 const batch = '00000000-0000-4000-8000-000000000107';
 const packagingBatch = '00000000-0000-4000-8000-000000000109';
 const actor = '00000000-0000-4000-8000-000000000110';
+const reusedPalletSession = '00000000-0000-4000-8000-000000000113';
+const partialMultiSession = '00000000-0000-4000-8000-000000000114';
 
 function validSscc(body17: string) {
   const total = body17.split('').reverse().reduce((sum, char, index) => sum + Number(char) * (index % 2 === 0 ? 3 : 1), 0);
@@ -24,6 +27,37 @@ describe('imported unit traceability migration', () => {
   async function applyMigration(path: string) {
     try { await db.exec(readFileSync(path, 'utf8')); }
     catch (error) { throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  async function createImportedLabels(sessionId: string, prefix: string, count: number, boxId: string | null = null) {
+    const batchId = (await db.query<any>('SELECT gen_random_uuid() AS id')).rows[0].id;
+    await db.query(`INSERT INTO public.erp_import_sessions(id,company_id,actor,import_type,idempotency_key,request_hash,status)
+      VALUES ($1,$2,NULL,'unit',$3,'snapshot-test','completed')`, [sessionId, company, `snapshot-${sessionId}`]);
+    await db.query(`INSERT INTO public.code_generation_batches(
+        id,company_id,batch_no,generation_family,source,status,batch_kind,import_session_id,unit_sku_master_id,
+        sku_code_snapshot,gtin_snapshot,product_batch_snapshot,code_mode,symbol_type,requested_qty,generated_qty,
+        request_id,plant_id,production_line_id
+      ) VALUES ($1,$2,$3,'UNIT','ERP','SUCCESS','imported',$4,$5,'SKU-1','09506000134352','LOT-1','GS1','DATAMATRIX',$6,$6,$7,$8,$9)`,
+      [batchId, company, `SNAPSHOT-${prefix}`, sessionId, master, count, `snapshot-import:${sessionId}`, plant, line]);
+    const ids: string[] = [];
+    for (let index = 1; index <= count; index += 1) {
+      const id = (await db.query<any>('SELECT gen_random_uuid() AS id')).rows[0].id as string;
+      const serial = `${prefix}-${index}`;
+      const payload = `(01)09506000134352(17)280101(10)LOT-1\u001d(21)${serial}`;
+      await db.query(`INSERT INTO public.labels_units(
+          id,company_id,generation_batch_id,unit_sku_master_id,gtin,batch,mfd,expiry,mrp,serial,payload,gs1_payload,
+          plant_id,production_line_id,import_session_id,box_id
+        ) VALUES ($1,$2,$3,$4,'09506000134352','LOT-1','2027-01-01','2028-01-01',12.50,$5,$6,$6,$7,$8,$9,$10)`,
+        [id, company, batchId, master, serial, payload, plant, line, sessionId, boxId]);
+      ids.push(id);
+    }
+    return ids;
+  }
+  async function insertSnapshotShipment(shipmentNumber: string, unitIds: string[], shipmentCompany = company) {
+    const content = { pallets: [{ cartons: [{ boxes: [{ unitIds }] }] }] };
+    return (await db.query<any>(`INSERT INTO public.shipments(
+      company_id,plant_id,production_line_id,shipment_number,request_id,request_hash,destination_name,created_by,content_snapshot
+    ) VALUES ($1,$2,$3,$4,$5,$6,'Warehouse',$7,$8::jsonb) RETURNING id`,
+      [shipmentCompany, plant, line, shipmentNumber, `request-${shipmentNumber}`, `hash-${shipmentNumber}`, actor, JSON.stringify(content)])).rows[0].id as string;
   }
   beforeAll(async () => {
     db = new PGlite();
@@ -49,7 +83,7 @@ describe('imported unit traceability migration', () => {
         UNIQUE(company_id,shipment_id,pallet_id), FOREIGN KEY(company_id,shipment_id) REFERENCES public.shipments(company_id,id)
       );
       CREATE UNIQUE INDEX shipment_pallets_company_active_pallet_key ON public.shipment_pallets(company_id,pallet_id) WHERE released_at IS NULL;
-      CREATE TABLE public.erp_import_sessions(id uuid PRIMARY KEY, company_id uuid NOT NULL, actor uuid, import_type text NOT NULL, idempotency_key text NOT NULL, request_hash text NOT NULL, status text NOT NULL, result_json jsonb, UNIQUE(company_id,import_type,idempotency_key));
+      CREATE TABLE public.erp_import_sessions(id uuid PRIMARY KEY, company_id uuid NOT NULL, actor uuid, import_type text NOT NULL, idempotency_key text NOT NULL, request_hash text NOT NULL, status text NOT NULL, result_json jsonb, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(company_id,import_type,idempotency_key));
       CREATE TABLE public.skus(id uuid PRIMARY KEY, company_id uuid NOT NULL, sku_code text NOT NULL, sku_name text);
       CREATE TABLE public.unit_sku_master(id uuid PRIMARY KEY, company_id uuid NOT NULL, sku_code text NOT NULL, gtin text NOT NULL, batch text NOT NULL, expiry date NOT NULL, mfd date NOT NULL, mrp numeric(10,2) NOT NULL, deleted_at timestamptz);
       CREATE TYPE public.code_mode_enum AS ENUM ('GS1','PIC');
@@ -78,12 +112,20 @@ describe('imported unit traceability migration', () => {
         status text NOT NULL DEFAULT 'prepared', printer_name text, requested_by uuid,
         created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
       );
+      CREATE TABLE public.phase44_audit_events(
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid, actor text NOT NULL,
+        actor_user_id uuid, actor_role text, action text NOT NULL, status text NOT NULL,
+        integration_system text, resource_type text, resource_id text, previous_state jsonb,
+        new_state jsonb, metadata jsonb NOT NULL DEFAULT '{}'::jsonb, search_text text NOT NULL DEFAULT '',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
       INSERT INTO public.companies VALUES ('${company}','RxTrace Co');
+      INSERT INTO public.companies VALUES ('${otherCompany}','Other Co');
       INSERT INTO public.plants(id,company_id,name,street_address,city_state) VALUES ('${plant}','${company}','Plant 1','Factory Road','Nairobi');
       INSERT INTO public.plant_production_lines(id,company_id,plant_id,name) VALUES ('${line}','${company}','${plant}','Line A');
       INSERT INTO public.skus VALUES ('00000000-0000-4000-8000-000000000111','${company}','SKU-1','Imported Product');
-      INSERT INTO public.erp_import_sessions VALUES ('${session}','${company}',NULL,'unit','request-1','hash','completed');
-      INSERT INTO public.erp_import_sessions VALUES ('${otherSession}','${company}',NULL,'unit','request-2','hash','completed');
+      INSERT INTO public.erp_import_sessions(id,company_id,actor,import_type,idempotency_key,request_hash,status) VALUES ('${session}','${company}',NULL,'unit','request-1','hash','completed');
+      INSERT INTO public.erp_import_sessions(id,company_id,actor,import_type,idempotency_key,request_hash,status) VALUES ('${otherSession}','${company}',NULL,'unit','request-2','hash','completed');
       INSERT INTO public.unit_sku_master VALUES ('${master}','${company}','SKU-1','09506000134352','LOT-1','2028-01-01','2027-01-01',12.50,NULL);
       INSERT INTO public.code_generation_batches(id,company_id,batch_no,generation_family,source,status,unit_sku_master_id,sku_code_snapshot,gtin_snapshot,product_batch_snapshot,code_mode,symbol_type,requested_qty,generated_qty,request_id,meta,plant_id,production_line_id)
         VALUES ('${batch}','${company}','ERP-1','UNIT','ERP','SUCCESS','${master}','SKU-1','09506000134352','LOT-1','GS1','DATAMATRIX',5,5,'erp-import:${session}:${master}','{}','${plant}','${line}');
@@ -96,6 +138,7 @@ describe('imported unit traceability migration', () => {
     await applyMigration('supabase/migrations/20270120030000_restore_phase0_aggregate.sql');
     await applyMigration('supabase/migrations/20270120040000_fix_aggregation_expiry_type.sql');
     await applyMigration('supabase/migrations/20270122010000_imported_unit_traceability.sql');
+    await applyMigration('supabase/migrations/20270123010000_erp_import_history_archive.sql');
     await db.query("UPDATE public.code_generation_batches SET batch_kind='imported', import_session_id=$1 WHERE id=$2", [session, batch]);
   }, 30000);
   afterAll(async () => { await db?.close(); });
@@ -113,6 +156,13 @@ describe('imported unit traceability migration', () => {
       bool_and(payload LIKE '%' || serial) AS original_payload
       FROM public.erp_import_session_labels`, [company, session, batch, master, plant, line]);
     expect(saved.rows[0]).toEqual({ count: 5, first_serial: 'TRUST-1', last_serial: 'TRUST-5', exact_scope: true, exact_master_metadata: true, original_payload: true });
+  });
+
+  it('refuses to archive the five saved units until every accepted unit belongs to a shipment', async () => {
+    await expect(db.query('SELECT public.phase_set_erp_import_archive_state($1,$2,$3,$4)', [company, session, 'archive', actor]))
+      .rejects.toThrow(/IMPORT_UNITS_NOT_ALL_ASSIGNED_TO_SHIPMENTS/);
+    const state = await db.query<any>('SELECT archived_at FROM public.erp_import_sessions WHERE id=$1', [session]);
+    expect(state.rows[0].archived_at).toBeNull();
   });
 
   it('prints imported DataMatrix identifiers, aggregates them through SSCC levels, and ships and receives the same units', async () => {
@@ -160,6 +210,63 @@ describe('imported unit traceability migration', () => {
       JOIN public.erp_import_session_labels i ON i.label_unit_id=u.id AND i.company_id=u.company_id
       WHERE s.id=$1 GROUP BY s.id`, [shipmentId]);
     expect(received.rows).toEqual([{ status: 'received', unit_count: '5', imported_labels: 5 }]);
+  });
+
+  it('does not count a new unit added to a released pallet as shipped by its old snapshot', async () => {
+    const boxId = '00000000-0000-4000-8000-000000000201';
+    const [newUnitId] = await createImportedLabels(reusedPalletSession, 'REUSED-PALLET', 1, boxId);
+    const released = await db.query<any>(`SELECT count(*)::int AS count FROM public.shipment_pallets sp
+      JOIN public.shipments s ON s.company_id=sp.company_id AND s.id=sp.shipment_id
+      WHERE sp.company_id=$1 AND s.status='received' AND sp.released_at IS NOT NULL`, [company]);
+    expect(released.rows[0].count).toBe(1);
+
+    // A snapshot in another tenant must not be evidence for this company's import.
+    await insertSnapshotShipment('other-company-reused-unit', [newUnitId], otherCompany);
+    await expect(db.query('SELECT public.phase_set_erp_import_archive_state($1,$2,$3,$4)', [company, reusedPalletSession, 'archive', actor]))
+      .rejects.toThrow(/IMPORT_UNITS_NOT_ALL_ASSIGNED_TO_SHIPMENTS/);
+    const state = await db.query<any>(`SELECT s.archived_at,
+      (SELECT count(*)::int FROM public.phase44_audit_events a WHERE a.resource_id=s.id::text) AS audit_count
+      FROM public.erp_import_sessions s WHERE s.company_id=$1 AND s.id=$2`, [company, reusedPalletSession]);
+    expect(state.rows[0]).toEqual({ archived_at: null, audit_count: 0 });
+  });
+
+  it('requires every imported unit across partial shipment snapshots before atomic archive', async () => {
+    const ids = await createImportedLabels(partialMultiSession, 'MULTI-SHIPMENT', 3);
+    await insertSnapshotShipment('multi-import-partial-1', ids.slice(0, 2));
+    await expect(db.query('SELECT public.phase_set_erp_import_archive_state($1,$2,$3,$4)', [company, partialMultiSession, 'archive', actor]))
+      .rejects.toThrow(/IMPORT_UNITS_NOT_ALL_ASSIGNED_TO_SHIPMENTS/);
+    const stillActive = await db.query<any>(`SELECT archived_at,
+      (SELECT count(*)::int FROM public.phase44_audit_events WHERE resource_id=$2::text) AS audit_count
+      FROM public.erp_import_sessions WHERE company_id=$1 AND id=$2::uuid`, [company, partialMultiSession]);
+    expect(stillActive.rows[0]).toEqual({ archived_at: null, audit_count: 0 });
+
+    await insertSnapshotShipment('multi-import-partial-2', ids.slice(2));
+    const archived = await db.query<any>('SELECT public.phase_set_erp_import_archive_state($1,$2,$3,$4) AS result', [company, partialMultiSession, 'archive', actor]);
+    expect(archived.rows[0].result).toMatchObject({ session_id: partialMultiSession, archived: true, accepted_count: 3, assigned_count: 3 });
+    const archiveAudit = await db.query<any>(`SELECT count(*)::int AS count, max((metadata->>'assigned_count')::int) AS assigned
+      FROM public.phase44_audit_events WHERE company_id=$1 AND resource_id=$2`, [company, partialMultiSession]);
+    expect(archiveAudit.rows[0]).toEqual({ count: 1, assigned: 3 });
+  });
+
+  it('archives and restores the completed import without deleting serials, shipment links or audit history', async () => {
+    const archived = await db.query<any>('SELECT public.phase_set_erp_import_archive_state($1,$2,$3,$4) AS result', [company, session, 'archive', actor]);
+    expect(archived.rows[0].result).toMatchObject({ session_id: session, archived: true, accepted_count: 5, assigned_count: 5 });
+    const preserved = await db.query<any>(`SELECT count(DISTINCT imported.label_unit_id)::int AS labels,
+      count(DISTINCT shipment_pallet.id)::int AS shipment_links, max(s.archived_at) IS NOT NULL AS archived
+      FROM public.erp_import_session_labels imported
+      JOIN public.labels_units unit ON unit.id=imported.label_unit_id AND unit.company_id=imported.company_id
+      JOIN public.boxes box ON box.id=unit.box_id AND box.company_id=unit.company_id
+      JOIN public.cartons carton ON carton.id=box.carton_id AND carton.company_id=box.company_id
+      JOIN public.shipment_pallets shipment_pallet ON shipment_pallet.pallet_id=carton.pallet_id AND shipment_pallet.company_id=carton.company_id
+      JOIN public.erp_import_sessions s ON s.id=imported.import_session_id AND s.company_id=imported.company_id
+      WHERE imported.company_id=$1 AND imported.import_session_id=$2`, [company, session]);
+    expect(preserved.rows[0]).toEqual({ labels: 5, shipment_links: 1, archived: true });
+    const restored = await db.query<any>('SELECT public.phase_set_erp_import_archive_state($1,$2,$3,$4) AS result', [company, session, 'restore', actor]);
+    expect(restored.rows[0].result).toMatchObject({ session_id: session, archived: false });
+    const audit = await db.query<any>('SELECT action FROM public.phase44_audit_events WHERE resource_id=$1 ORDER BY created_at,id', [session]);
+    expect(audit.rows.map((row: any) => row.action)).toEqual(['ERP_IMPORT_ARCHIVED', 'ERP_IMPORT_RESTORED']);
+    const stillSaved = await db.query<any>('SELECT count(*)::int AS count FROM public.erp_import_session_labels WHERE company_id=$1 AND import_session_id=$2', [company, session]);
+    expect(stillSaved.rows[0].count).toBe(5);
   });
 
   it('rejects mismatched import sessions and prevents accepted serial or snapshot edits', async () => {

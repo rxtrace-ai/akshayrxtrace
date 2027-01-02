@@ -4,6 +4,7 @@ import { phase1Context, canUsePlant, canUseLine, hasPermission, getCurrentUserRo
 import { createPrintManifestSelection } from '@/lib/printCenter/selection';
 import { resolveOperationalContext } from '@/lib/phase1/operationalContext';
 import { shipmentDocumentRequestMatches } from '@/lib/traceability/shipment-documents';
+import { validateImportedManifestSelection } from '@/lib/printCenter/importManifest';
 
 export const runtime = 'nodejs';
 
@@ -119,12 +120,16 @@ export async function POST(req: Request) {
   const skuCode = body?.sku_code ? String(body.sku_code).trim().toUpperCase() : null;
   const productBatch = body?.product_batch ? String(body.product_batch).trim() : null;
   const packagingLevel = body?.packaging_level ? String(body.packaging_level).trim().toLowerCase() : null;
+  const importSessionId = body?.import_session_id ? String(body.import_session_id).trim() : null;
+  if (importSessionId && !/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(importSessionId)) return NextResponse.json({ error: 'A valid ERP import session ID is required.' }, { status: 400 });
   const generationBatchIds: string[] = Array.isArray(body?.generation_batch_ids) ? [...new Set<string>((body.generation_batch_ids as unknown[]).map((value) => String(value)))] : [];
   if (!['pdf','png','jpg','zpl','epl','csv','txt'].includes(format) || !Number.isInteger(itemCount) || itemCount < 1 || itemCount > 100000 || !requestId || requestId.length > 120 || (checksum && !/^[a-f0-9]{64}$/i.test(checksum))) {
     return NextResponse.json({ error: 'A supported format and valid item_count are required' }, { status: 400 });
   }
   if (body?.status === 'reprinted' && !reprintReason) return NextResponse.json({ error: 'A reason is required when reprinting labels.' }, { status: 400 });
-  if ((skuCode || productBatch || packagingLevel || generationBatchIds.length) && (!skuCode || !productBatch || !['unit','box','carton','pallet'].includes(packagingLevel || '') || !generationBatchIds.length)) return NextResponse.json({ error: 'SKU, batch, packaging level and resolved generation batches are required together' }, { status: 400 });
+  if (importSessionId) {
+    if (packagingLevel !== 'unit' || !generationBatchIds.length) return NextResponse.json({ error: 'Imported label manifests require unit labels and their exact generation batches.' }, { status: 400 });
+  } else if ((skuCode || productBatch || packagingLevel || generationBatchIds.length) && (!skuCode || !productBatch || !['unit','box','carton','pallet'].includes(packagingLevel || '') || !generationBatchIds.length)) return NextResponse.json({ error: 'SKU, batch, packaging level and resolved generation batches are required together' }, { status: 400 });
   if (!plantId || !productionLineId) return NextResponse.json({ error: 'Select a plant and production line before creating a print job.' }, { status: 400 });
   const admin = getSupabaseAdmin();
   let selectedLine: { id: string; name: string } | null = null;
@@ -138,6 +143,21 @@ export async function POST(req: Request) {
   }
   const batchId = body?.generation_batch_id ? String(body.generation_batch_id) : null;
   const resolvedBatchIds: string[] = generationBatchIds.length ? generationBatchIds : batchId ? [batchId] : [];
+  let exactImportReferences: string[] = [];
+  let exactImportBatchIds: string[] = [];
+  if (importSessionId) {
+    const { data: session, error: sessionError } = await admin.from('erp_import_sessions').select('id,import_type,status').eq('company_id', context.companyId).eq('id', importSessionId).maybeSingle();
+    if (sessionError) return NextResponse.json({ error: 'Unable to verify imported label manifest access.' }, { status: 500 });
+    if (!session || session.import_type !== 'unit' || session.status !== 'completed') return NextResponse.json({ error: 'Completed imported labels were not found in this company.' }, { status: 404 });
+    const { data: acceptedLabels, error: acceptedError } = await admin.from('erp_import_session_labels').select('label_unit_id,generation_batch_id')
+      .eq('company_id', context.companyId).eq('import_session_id', importSessionId);
+    if (acceptedError) return NextResponse.json({ error: 'Unable to verify exact imported label references.' }, { status: 500 });
+    exactImportReferences = (acceptedLabels || []).map((item: any) => String(item.label_unit_id));
+    exactImportBatchIds = [...new Set((acceptedLabels || []).map((item: any) => String(item.generation_batch_id)))];
+    if (!exactImportReferences.length || exactImportReferences.length !== itemCount || exactImportBatchIds.length !== resolvedBatchIds.length || exactImportBatchIds.some((id) => !resolvedBatchIds.includes(id))) {
+      return NextResponse.json({ error: 'Imported manifest selection must match every exact saved label from this import.' }, { status: 400 });
+    }
+  }
   if (resolvedBatchIds.length) {
     let batchQuery = admin.from('code_generation_batches').select('id,plant_id,production_line_id,batch_kind,import_session_id,sku_code_snapshot,product_batch_snapshot,generation_family').eq('company_id', context.companyId).in('id', resolvedBatchIds);
     if (skuCode) batchQuery = batchQuery.ilike('sku_code_snapshot', skuCode).ilike('product_batch_snapshot', productBatch!);
@@ -151,6 +171,7 @@ export async function POST(req: Request) {
   const references: string[] = Array.isArray(body?.label_references) ? body.label_references.map((value:unknown)=>String(value)) : [];
   const identifiers: string[] = Array.isArray(body?.identifier_references) ? body.identifier_references.map((value:unknown)=>String(value)) : [];
   if (identifiers.length && (identifiers.length !== itemCount || identifiers.some((value)=>!value || value.length>120))) return NextResponse.json({ error:'Identifier references must match the print quantity' }, { status:400 });
+  if (importSessionId && !validateImportedManifestSelection({ acceptedReferences: exactImportReferences, acceptedGenerationBatchIds: exactImportBatchIds, requestedReferences: references, requestedGenerationBatchIds: resolvedBatchIds, itemCount }).ok) return NextResponse.json({ error: 'Imported manifest references must include every exact accepted label from this session.' }, { status: 400 });
   if (references.length) {
     if (!packagingLevel || !resolvedBatchIds.length || references.length !== itemCount || new Set(references).size !== references.length) return NextResponse.json({ error: 'Label references must match the selected quantity and packaging level' }, { status: 400 });
     const table = packagingLevel === 'unit' ? 'labels_units' : packagingLevel === 'box' ? 'boxes' : packagingLevel === 'carton' ? 'cartons' : 'pallets';
@@ -183,12 +204,12 @@ export async function POST(req: Request) {
   const { data: existing, error: existingError } = await admin.from('print_manifests').select('*').eq('company_id', context.companyId).eq('request_id', requestId).maybeSingle();
   if (existingError) return NextResponse.json({ error: 'Unable to check print request history' }, { status: 500 });
   if (existing) {
-    if (existing.format !== format || existing.item_count !== itemCount || existing.generation_batch_id !== manifestBatchId || existing.template_key !== templateKey || existing.checksum_sha256 !== checksum || (existing.reprint_reason || null) !== reprintReason || (existing.sku_code_snapshot || null) !== skuCode || (existing.product_batch_snapshot || null) !== productBatch || (existing.packaging_level || null) !== packagingLevel) return NextResponse.json({ error: 'Request ID was reused with different print details' }, { status: 409 });
+    if (existing.format !== format || existing.item_count !== itemCount || existing.generation_batch_id !== manifestBatchId || existing.import_session_id !== importSessionId || existing.template_key !== templateKey || existing.checksum_sha256 !== checksum || (existing.reprint_reason || null) !== reprintReason || (existing.sku_code_snapshot || null) !== skuCode || (existing.product_batch_snapshot || null) !== productBatch || (existing.packaging_level || null) !== packagingLevel) return NextResponse.json({ error: 'Request ID was reused with different print details' }, { status: 409 });
     return NextResponse.json({ item: existing, duplicate: true });
   }
   const { data, error } = await admin.from('print_manifests').insert({
-    company_id: context.companyId, plant_id: plantId, generation_batch_id: manifestBatchId,
-    sku_name_snapshot: selectedSku?.sku_name || null, sku_code_snapshot: selectionMetadata?.sku_code_snapshot || null, product_batch_snapshot: selectionMetadata?.product_batch_snapshot || null, packaging_level: selectionMetadata?.packaging_level || null, generation_batch_ids: selectionMetadata?.generation_batch_ids.length ? selectionMetadata.generation_batch_ids : null,
+    company_id: context.companyId, plant_id: plantId, generation_batch_id: manifestBatchId, import_session_id: importSessionId,
+    sku_name_snapshot: selectedSku?.sku_name || null, sku_code_snapshot: selectionMetadata?.sku_code_snapshot || null, product_batch_snapshot: selectionMetadata?.product_batch_snapshot || null, packaging_level: selectionMetadata?.packaging_level || packagingLevel || null, generation_batch_ids: selectionMetadata?.generation_batch_ids.length ? selectionMetadata.generation_batch_ids : resolvedBatchIds.length ? resolvedBatchIds : null,
     request_id: requestId, template_key: templateKey, format, item_count: itemCount, checksum_sha256: checksum,
     status: body?.status === 'reprinted' ? 'reprinted' : 'generated', exported_at: new Date().toISOString(),
     reprint_reason: reprintReason,
@@ -207,7 +228,7 @@ export async function POST(req: Request) {
   if (error) {
     if (error.code === '23505') {
       const { data: replay } = await admin.from('print_manifests').select('*').eq('company_id', context.companyId).eq('request_id', requestId).maybeSingle();
-      if (replay && replay.format === format && replay.item_count === itemCount && replay.checksum_sha256 === checksum && (replay.sku_code_snapshot || null) === skuCode && (replay.product_batch_snapshot || null) === productBatch && (replay.packaging_level || null) === packagingLevel) return NextResponse.json({ item: replay, duplicate: true });
+      if (replay && replay.format === format && replay.item_count === itemCount && replay.checksum_sha256 === checksum && replay.import_session_id === importSessionId && (replay.sku_code_snapshot || null) === skuCode && (replay.product_batch_snapshot || null) === productBatch && (replay.packaging_level || null) === packagingLevel) return NextResponse.json({ item: replay, duplicate: true });
       return NextResponse.json({ error: 'Request ID was concurrently used for another print operation' }, { status: 409 });
     }
     return NextResponse.json({ error: 'Unable to create print manifest' }, { status: 500 });
