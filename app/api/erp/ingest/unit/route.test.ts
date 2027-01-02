@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 
 const state = vi.hoisted(() => ({
   sessionMode: 'new' as 'new' | 'replay' | 'in_progress',
   masters: [] as any[],
   existingSerials: new Set<string>(),
   uniqueConflictSerial: null as string | null,
+  insertErrorCode: null as string | null,
+  insertErrorSerial: null as string | null,
+  refundOk: true,
+  complianceProfile: null as any,
   insertedRows: [] as any[],
   masterLookupCompanies: [] as string[],
   completions: [] as any[],
@@ -51,6 +53,14 @@ vi.mock('@/lib/supabase/admin', () => ({
         };
         return query;
       }
+      if (table === 'company_compliance_profiles') {
+        const query = {
+          select: () => query,
+          eq: () => query,
+          maybeSingle: async () => ({ data: state.complianceProfile, error: null }),
+        };
+        return query;
+      }
       if (table === 'labels_units') {
         let serial = '';
         const query = {
@@ -60,6 +70,10 @@ vi.mock('@/lib/supabase/admin', () => ({
           insert: (value: any) => ({
             select: async () => {
               const rows = Array.isArray(value) ? value : [value];
+              const requestedSchemaError = state.insertErrorCode && (Array.isArray(value)
+                ? !state.insertErrorSerial
+                : rows.some((row) => row.serial === state.insertErrorSerial));
+              if (requestedSchemaError) return { data: null, error: { code: state.insertErrorCode, message: state.insertErrorCode === 'PGRST204' ? "Could not find the 'sku_code' column of 'labels_units' in the schema cache" : 'database operation failed' } };
               if (state.uniqueConflictSerial && rows.some((row) => row.serial === state.uniqueConflictSerial)) return { data: null, error: { code: '23505', message: 'duplicate serial' } };
               if (rows.some((row) => row.mrp == null)) return { data: null, error: { code: '23502', message: 'mrp may not be null' } };
               state.insertedRows.push(...rows);
@@ -93,7 +107,10 @@ vi.mock('@/lib/unitSkuMasterLink', () => ({
 vi.mock('@/lib/erp/importSessions', () => ({
   beginErpImportSession: async () => {
     if (state.sessionMode === 'in_progress') return { mode: 'in_progress', sessionId: 'session-1' };
-    if (state.sessionMode === 'replay') return { mode: 'replay', sessionId: 'session-1', responseStatus: 200, result: { success: true, replay: true, imported: 5 } };
+    if (state.sessionMode === 'replay') {
+      const previous = state.completions.at(-1);
+      return { mode: 'replay', sessionId: 'session-1', responseStatus: previous?.responseStatus || 200, result: previous?.result || { success: true, replay: true, imported: 5 } };
+    }
     return { mode: 'new', sessionId: 'session-1' };
   },
   completeErpImportSession: async (input: any) => { state.completions.push(input); },
@@ -103,7 +120,7 @@ vi.mock('@/lib/erp/importSessions', () => ({
 
 vi.mock('@/lib/entitlement/enforce', () => ({
   enforceEntitlement: async (input: any) => { state.consumption.push(input); return { allow: true, reason_code: 'ALLOWED' }; },
-  refundEntitlement: async (input: any) => { state.refunds.push(input); return { ok: true }; },
+  refundEntitlement: async (input: any) => { state.refunds.push(input); return { ok: state.refundOk }; },
 }));
 
 vi.mock('@/lib/audit', () => ({ writeAuditLog: async () => undefined }));
@@ -134,6 +151,10 @@ describe('POST /api/erp/ingest/unit', () => {
     state.masters = [master()];
     state.existingSerials = new Set();
     state.uniqueConflictSerial = null;
+    state.insertErrorCode = null;
+    state.insertErrorSerial = null;
+    state.refundOk = true;
+    state.complianceProfile = null;
     state.insertedRows = [];
     state.masterLookupCompanies = [];
     state.completions = [];
@@ -143,11 +164,7 @@ describe('POST /api/erp/ingest/unit', () => {
     state.generationBatchUpdates = [];
   });
 
-  it('imports five serials with the selected SKU Master metadata under the actual NOT NULL MRP schema', async () => {
-    const schema = readFileSync(resolve(process.cwd(), 'tests/phase0/fixtures/catalog-public-tables.sql'), 'utf8');
-    const labelsUnits = schema.match(/CREATE TABLE public\."labels_units" \(([\s\S]*?)\n\);/)?.[1] || '';
-    expect(labelsUnits).toMatch(/"mrp" numeric\(10,2\) NOT NULL/);
-
+  it('imports five Universal GS1 serials with selected SKU Master metadata', async () => {
     const response = await post(serialRows());
     const body = await response.json();
     expect(response.status).toBe(200);
@@ -157,6 +174,7 @@ describe('POST /api/erp/ingest/unit', () => {
     expect(state.insertedRows.map((row) => row.payload)).toEqual(['TT-1', 'TT-2', 'TT-3', 'TT-4', 'TT-5'].map((serial) => `0109506000134352112501021727010210LOT-1\u001d21${serial}`));
     expect(state.insertedRows.every((row) => row.mrp === '12.50' && row.mfd === '2025-01-02' && row.expiry === '2027-01-02')).toBe(true);
     expect(state.insertedRows.every((row) => row.unit_sku_master_id === 'master-1' && row.gtin === '09506000134352' && row.batch === 'LOT-1')).toBe(true);
+    expect(state.insertedRows.every((row) => !Object.hasOwn(row, 'sku_code'))).toBe(true);
     expect(state.generationBatches).toHaveLength(1);
     expect(state.generationBatches[0]).toMatchObject({ source: 'ERP', batch_kind: 'imported', import_session_id: 'session-1', unit_sku_master_id: 'master-1', plant_id: 'plant-1', production_line_id: 'line-1', generation_family: 'UNIT' });
     expect(state.insertedRows.every((row) => row.generation_batch_id === 'generation-1' && row.import_session_id === 'session-1' && row.plant_id === 'plant-1' && row.production_line_id === 'line-1')).toBe(true);
@@ -164,6 +182,21 @@ describe('POST /api/erp/ingest/unit', () => {
     expect(body.row_results.filter((item: any) => item.status === 'accepted').every((item: any) => item.id && item.generation_batch_id === 'generation-1')).toBe(true);
     expect(state.consumption).toHaveLength(1);
     expect(state.consumption[0]).toMatchObject({ quantity: 5 });
+  });
+
+  it('imports serial-only rows under an enabled Kenya profile', async () => {
+    state.complianceProfile = {
+      enabled: true,
+      config: { fields: { productRegistration: true, manufacturingSiteGln: false, batch: true, mfd: true, expiry: true }, identifiers: {} },
+    };
+    const response = await post(serialRows(1), 'kenya-import', {
+      compliance_profile: 'kenya-configurable-v1', country_code: 'KE', product_registration: 'KE-REG-1',
+    });
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body).toMatchObject({ code_profile: 'kenya-configurable-v1', country_code: 'KE', results: { imported: 1 } });
+    expect(state.insertedRows[0].payload).toBe('0109506000134352112501021727010210LOT-1\u001d21TT-1');
+    expect(state.insertedRows[0]).not.toHaveProperty('sku_code');
   });
 
   it.each([
@@ -225,6 +258,61 @@ describe('POST /api/erp/ingest/unit', () => {
     expect(state.consumption[0].quantity).toBe(5);
     expect(state.refunds).toHaveLength(1);
     expect(state.refunds[0]).toMatchObject({ quantity: 1, consumptionRequestId: 'erp:unit_ingest:session-1:batch:0' });
+  });
+
+  it('treats PostgREST missing-column rejection as terminal only after refund and replays it idempotently', async () => {
+    state.insertErrorCode = 'PGRST204';
+    const first = await post(serialRows(2), 'schema-rejection');
+    const firstBody = await first.json();
+    expect(first.status).toBe(422);
+    expect(firstBody).toMatchObject({ success: false, error: { code: 'UNIT_INSERT_REJECTED' }, quota_refunded: 2 });
+    expect(state.insertedRows).toHaveLength(0);
+    expect(state.consumption).toHaveLength(1);
+    expect(state.consumption[0]).toMatchObject({ quantity: 2, requestId: 'erp:unit_ingest:session-1:batch:0' });
+    expect(state.refunds).toEqual([expect.objectContaining({ quantity: 2, consumptionRequestId: 'erp:unit_ingest:session-1:batch:0' })]);
+    expect(state.completions.at(-1)).toMatchObject({ status: 'failed', responseStatus: 422 });
+
+    state.sessionMode = 'replay';
+    const replay = await post(serialRows(2), 'schema-rejection');
+    expect(replay.status).toBe(422);
+    expect(await replay.json()).toEqual(firstBody);
+    expect(state.consumption).toHaveLength(1);
+    expect(state.refunds).toHaveLength(1);
+  });
+
+  it('keeps quota consumed for an uncertain insert result', async () => {
+    state.insertErrorCode = '08006';
+    const response = await post(serialRows(2), 'uncertain-insert');
+    const body = await response.json();
+    expect(response.status).toBe(500);
+    expect(body.error.code).toBe('INSERT_OUTCOME_UNKNOWN');
+    expect(state.consumption).toHaveLength(1);
+    expect(state.refunds).toHaveLength(0);
+    expect(state.completions.at(-1)).toMatchObject({ status: 'failed', responseStatus: 500 });
+  });
+
+  it('does not mark a confirmed rejection terminal when the refund is not verified', async () => {
+    state.insertErrorCode = 'PGRST204';
+    state.refundOk = false;
+    const response = await post(serialRows(2), 'refund-failure');
+    const body = await response.json();
+    expect(response.status).toBe(500);
+    expect(body.error.code).toBe('QUOTA_RECONCILIATION_REQUIRED');
+    expect(body.quota_refunded).toBe(0);
+    expect(state.refunds).toHaveLength(1);
+    expect(state.completions.at(-1)).toMatchObject({ status: 'failed', responseStatus: 500 });
+  });
+
+  it('keeps known partial commits and refunds only the uninserted and duplicate units', async () => {
+    state.uniqueConflictSerial = 'TT-1';
+    state.insertErrorCode = 'PGRST204';
+    state.insertErrorSerial = 'TT-3';
+    const response = await post(serialRows(5), 'partial-schema-rejection');
+    const body = await response.json();
+    expect(response.status).toBe(422);
+    expect(body).toMatchObject({ import_session_id: 'session-1', results: { imported: 1, duplicates: 1 }, quota_refunded: 4 });
+    expect(state.insertedRows.map((row) => row.serial)).toEqual(['TT-2']);
+    expect(state.refunds).toEqual([expect.objectContaining({ quantity: 4, consumptionRequestId: 'erp:unit_ingest:session-1:batch:0' })]);
   });
 
   it('continues to accept generic ERP rows carrying all required metadata', async () => {

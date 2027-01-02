@@ -1,10 +1,39 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
+// Explicit allowlist of columns present on the migrated public.labels_units table.
+// sku_code belongs to generation-batch snapshots, not labels_units.
+export const LABELS_UNIT_INSERT_COLUMNS = [
+  'company_id', 'sku_id', 'unit_sku_master_id', 'generation_batch_id', 'import_session_id',
+  'plant_id', 'production_line_id', 'gtin', 'batch', 'mfd', 'expiry', 'mrp', 'serial',
+  'gs1_payload', 'code_mode', 'payload',
+] as const;
+
+export function toLabelsUnitInsertRow(source: Record<string, unknown>) {
+  return {
+    company_id: source.company_id,
+    sku_id: source.sku_id,
+    unit_sku_master_id: source.unit_sku_master_id,
+    generation_batch_id: source.generation_batch_id,
+    import_session_id: source.import_session_id,
+    plant_id: source.plant_id,
+    production_line_id: source.production_line_id,
+    gtin: source.gtin,
+    batch: source.batch,
+    mfd: source.mfd,
+    expiry: source.expiry,
+    mrp: source.mrp,
+    serial: source.serial,
+    gs1_payload: source.gs1_payload,
+    code_mode: source.code_mode,
+    payload: source.payload,
+  };
+}
+
 // Only explicit PostgreSQL rejection codes establish that an INSERT rolled back.
 // A transport error/timeout can arrive after commit and must not trigger a refund.
 export function confirmedRejection(code?: string) {
   // 40003 is statement_completion_unknown, despite belonging to class 40.
-  return typeof code === 'string' && code !== '40003' && /^(22|23|40|42)[A-Z0-9]{3}$/.test(code);
+  return code === 'PGRST204' || (typeof code === 'string' && code !== '40003' && /^(22|23|40|42)[A-Z0-9]{3}$/.test(code));
 }
 
 export async function insertUnitBatchWithFallback<T extends object>(params: {

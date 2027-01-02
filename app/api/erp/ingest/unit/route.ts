@@ -1,4 +1,4 @@
-import { insertUnitBatchWithFallback } from '@/lib/erp/unitInsert';
+import { insertUnitBatchWithFallback, toLabelsUnitInsertRow } from '@/lib/erp/unitInsert';
 import { apiJson } from '@/lib/api/response';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { canUseLine, hasPermission, phase1Context, permissionError } from '@/lib/phase1/auth';
@@ -598,7 +598,7 @@ export async function POST(req: Request) {
 
         const insertion = await insertUnitBatchWithFallback({
           admin,
-          batch,
+          batch: batch.map((row) => toLabelsUnitInsertRow(row)),
           results,
         });
 
@@ -618,6 +618,7 @@ export async function POST(req: Request) {
         }
         let fatalError = insertion.fatalError;
         const refundQty = canRefund ? batch.length - inserted : 0;
+        let verifiedRefund = refundQty === 0;
         if (refundQty > 0) {
           const refund = await refundEntitlement({
             companyId,
@@ -626,6 +627,7 @@ export async function POST(req: Request) {
             consumptionRequestId: `erp:unit_ingest:${sessionId}:batch:${i / BATCH_SIZE}`,
           });
           if (!refund.ok) fatalError = 'QUOTA_RECONCILIATION_REQUIRED';
+          else verifiedRefund = true;
         }
 
         results.imported += inserted;
@@ -636,17 +638,29 @@ export async function POST(req: Request) {
             return updateCodeGenerationBatch({ batchId: id, status: generated ? 'PARTIAL_FAILED' : 'FAILED', generatedQty: generated, failedQty: groupedRows.length - generated, meta: { failure: String(fatalError), import_session_id: sessionId } });
           }));
           const payload = {
-            error: `Failed to import units: ${fatalError}`,
+            success: false,
+            error: {
+              code: canRefund
+                ? verifiedRefund ? 'UNIT_INSERT_REJECTED' : 'QUOTA_RECONCILIATION_REQUIRED'
+                : 'INSERT_OUTCOME_UNKNOWN',
+              message: canRefund && verifiedRefund
+                ? `The database rejected part of the import. ${refundQty} unused unit-label quota was refunded; retry with a new request ID.`
+                : `Import outcome requires reconciliation: ${fatalError}`,
+            },
+            quota_refunded: canRefund && verifiedRefund ? refundQty : 0,
+            import_session_id: sessionId,
             results,
           };
+
+          const responseStatus = canRefund && verifiedRefund ? 422 : 500;
 
           await completeErpImportSession({
             supabase: admin,
             sessionId,
             status: 'failed',
-            responseStatus: 500,
+            responseStatus,
             result: payload,
-            errorMessage: payload.error,
+            errorMessage: payload.error.message,
             summary: {
               validated: validRows.length,
               imported: results.imported,
@@ -656,7 +670,7 @@ export async function POST(req: Request) {
             },
           });
 
-          return apiJson(payload, { status: 500 });
+          return apiJson(payload, { status: responseStatus });
         }
       }
 

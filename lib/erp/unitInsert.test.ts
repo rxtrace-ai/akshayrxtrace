@@ -25,6 +25,10 @@ describe('ERP insertion accounting', () => {
     const f=fixture([{error:{message:'fetch failed'}}]);
     expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:0,canRefund:false});
   });
+  it('confirms a PostgREST missing-column schema rejection as rollback-safe', async () => {
+    const f=fixture([{error:{code:'PGRST204',message:"Could not find the 'sku_code' column of 'labels_units' in the schema cache"}}]);
+    expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:0,canRefund:true});
+  });
   it('does not authorize refunds for SQL statement completion unknown', async () => {
     const f=fixture([{error:{code:'40003',message:'statement completion unknown'}}]);
     expect(await insertUnitBatchWithFallback({...f,batch:rows})).toMatchObject({inserted:0,canRefund:false});

@@ -1,7 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Papa from 'papaparse';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -13,7 +13,7 @@ import { validateReceivedSerialRows, type ReceivedSerialRow } from '@/lib/phase1
 import { validateGTIN } from '@/lib/gs1/gtin';
 import { classifyReceiveAttempt, nextReceiveRequestId, receiveErrorMessage } from '@/lib/erp/receiveAttempt';
 import { useOperationalContext } from '@/components/layout/OperationalContextProvider';
-import { serializeExternalSerialImportTemplate } from '@/lib/serialization/csv';
+import { parseExternalSerialImportCsv, serializeExternalSerialImportTemplate } from '@/lib/serialization/csv';
 
 type Sku = { id: string; sku_code: string; gtin: string | null; batch: string; expiry: string; mfd?: string | null; mrp?: string | number | null };
 type SaveAttempt = { id: string; payload: { rows: ReceivedSerialRow[]; plant_id: string; production_line_id: string; compliance_profile: string; country_code: string | null; provider_key: string; product_registration?: string | null } };
@@ -90,12 +90,15 @@ export default function ReceiveFromTrustTagsPage() {
     setMessage(`${result.accepted.length} accepted, ${result.rejected.length} rejected, ${result.rejected.filter((item) => item.reason.toLowerCase().includes('duplicate')).length} duplicate${quantityMismatch ? `; expected ${expectedQuantity} accepted serials` : ''}.`);
   }
 
-  function importCsv(file: File) {
-    Papa.parse<ReceivedSerialRow>(file, { header: true, skipEmptyLines: true, complete: (result) => {
-      if (result.errors.length) { setMessage(result.errors[0]?.message || 'CSV could not be parsed.'); return; }
-      if (!result.meta.fields?.some((field) => field.trim().toLowerCase() === 'serial_number')) { setRows([]); setRejected([]); setMessage('CSV must include the required serial_number column.'); return; }
-      validate(result.data);
-    }, error: () => setMessage('CSV could not be parsed.') });
+  async function importCsv(file: File) {
+    try {
+      const result = parseExternalSerialImportCsv(await file.text());
+      if (result.errors.length) { setMessage(result.errors[0] || 'CSV could not be parsed.'); return; }
+      if (!result.fields.includes('serial_number')) { setRows([]); setRejected([]); setMessage('CSV must include the required serial_number column.'); return; }
+      validate(result.rows as ReceivedSerialRow[]);
+    } catch {
+      setMessage('CSV could not be parsed.');
+    }
   }
 
   async function saveAccepted() {
@@ -122,7 +125,15 @@ export default function ReceiveFromTrustTagsPage() {
         if (state === 'failed') {
           setPendingAttempt(null);
           setRequestId(null);
-          setMessage(`Confirmed failure: ${error} Correct the issue, then submit again with a new request ID.`);
+          const imported = Number(data?.results?.imported || 0);
+          setImportSummary(data?.results || null);
+          if (typeof data?.import_session_id === 'string' && imported > 0) {
+            setLatestImportSessionId(data.import_session_id);
+            void loadHistory();
+          }
+          setMessage(imported > 0
+            ? `Confirmed partial failure: ${imported} serials were saved; ${error} Any remaining serials can be retried with a new request ID.`
+            : `Confirmed failure: ${error} Correct the issue, then submit again with a new request ID.`);
         } else if (state === 'processing') {
           setMessage(`Processing: ${error} Retry with the same request ID.`);
         } else {

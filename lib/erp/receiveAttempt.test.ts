@@ -4,6 +4,7 @@ import { classifyReceiveAttempt, nextReceiveRequestId, receiveErrorMessage } fro
 describe('TrustTags receipt attempt state', () => {
   it('distinguishes confirmed terminal failure, processing, and uncertain responses', () => {
     expect(classifyReceiveAttempt(400, { error: { code: 'INCOMPLETE_SKU_MASTER', message: 'MRP is missing' } })).toBe('failed');
+    expect(classifyReceiveAttempt(422, { error: { code: 'UNIT_INSERT_REJECTED' }, quota_refunded: 2 })).toBe('failed');
     expect(classifyReceiveAttempt(409, { error: { code: 'IMPORT_IN_PROGRESS', message: 'Still processing' } })).toBe('processing');
     expect(classifyReceiveAttempt(503, { error: { message: 'Service unavailable' } })).toBe('uncertain');
     expect(classifyReceiveAttempt(200, null, false)).toBe('uncertain');
